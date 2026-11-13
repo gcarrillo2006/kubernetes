@@ -1,0 +1,9 @@
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: topolvm-hdd
+provisioner: topolvm.io
+parameters:
+  "topolvm.io/device-class": "hdd-pool"
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: true

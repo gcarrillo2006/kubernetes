@@ -1,0 +1,152 @@
+# Second ExternalDNS instance dedicated to Cloudflare, running alongside the
+# existing Pi-hole instance in externaldns.yaml. ExternalDNS only supports one
+# --provider per process, so public (Cloudflare) and internal (Pi-hole) DNS
+# are handled by separate Deployments sharing the same RBAC ClusterRole.
+#
+# Safety: only resources explicitly annotated with
+#   external-dns.alpha.kubernetes.io/cloudflare: "true"
+# are pushed to Cloudflare, so internal-only services aren't published to
+# public DNS by accident. --policy=upsert-only avoids deleting any records
+# this instance doesn't recognize as its own until you're confident in it.
+#
+# Setup:
+#   1. Create a Cloudflare API token scoped to Zone:DNS:Edit for homelab.test
+#      (same token as k8s/cert-manager/cloudflare-issuer.yaml can be reused).
+#   2. Do NOT commit the real token to git. Create the Secret out-of-band
+#      before applying this file:
+#        kubectl create secret generic cloudflare-api-token \
+#          --namespace kube-system \
+#          --from-literal=CF_API_TOKEN='<your-token>'
+#
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: external-dns-cloudflare
+  namespace: kube-system
+---
+# Self-contained rather than reusing the "external-dns" ClusterRole from
+# externaldns.yaml (Pi-hole instance), since that manifest isn't guaranteed
+# to be applied to every cluster running this one.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: external-dns-cloudflare
+rules:
+  - apiGroups: [""]
+    resources: ["services", "endpoints", "pods"]
+    verbs: ["get", "watch", "list"]
+  - apiGroups: ["extensions", "networking.k8s.io"]
+    resources: ["ingresses"]
+    verbs: ["get", "watch", "list"]
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["list", "watch"]
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["get", "watch", "list"]
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources: ["gateways", "httproutes", "tlsroutes", "tcproutes", "udproutes"]
+    verbs: ["get", "watch", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: external-dns-cloudflare-viewer
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: external-dns-cloudflare
+subjects:
+  - kind: ServiceAccount
+    name: external-dns-cloudflare
+    namespace: kube-system
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: external-dns-cloudflare
+  namespace: kube-system
+spec:
+  # Left at the implicit 1 replica, with no PodDisruptionBudget - see
+  # k8s/pdb/README.md. ExternalDNS has no leader election, so a second replica
+  # would be a second writer racing the first against the same Cloudflare zone
+  # and the same TXT ownership records. The Recreate strategy above exists for
+  # the same reason: never two of these at once, not even during a rollout.
+  #
+  # Losing it to a node drain only delays record reconciliation until the pod
+  # is rescheduled; existing records keep resolving throughout.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: external-dns-cloudflare
+  template:
+    metadata:
+      labels:
+        app: external-dns-cloudflare
+    spec:
+      serviceAccountName: external-dns-cloudflare
+      containers:
+        - name: external-dns
+          image: registry.k8s.io/external-dns/external-dns:v0.21.0
+          # ExternalDNS always serves /metrics (and /healthz) on 7979; the port
+          # only needs declaring so the Service below and its ServiceMonitor
+          # (k8s/monitoring/servicemonitors.yaml) can reference it by name.
+          ports:
+            - containerPort: 7979
+              name: metrics
+          envFrom:
+            - secretRef:
+                name: cloudflare-api-token
+          args:
+            - --source=ingress
+            # Gateway API CRDs (httproutes.gateway.networking.k8s.io etc.) are now
+            # installed via k8s/gateway-api - see standard-install.yaml.
+            - --source=gateway-httproute
+            # Uncomment if/when Traefik is installed (watches its IngressRoute CRD):
+            #- --source=traefik-proxy
+            - --provider=cloudflare
+            # cloudflare-proxied defaults to false; add the bare flag (no "=false", kingpin
+            # rejects that syntax) if you ever want orange-cloud proxying enabled.
+            - --domain-filter=homelab.test
+            - --annotation-filter=external-dns.alpha.kubernetes.io/cloudflare=true
+            - --txt-owner-id=k8s-cloudflare
+            - --policy=upsert-only
+            - --log-level=info
+            - --log-format=text
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+      securityContext:
+        fsGroup: 65534 # For ExternalDNS to be able to read Kubernetes token files
+        runAsNonRoot: true
+        runAsUser: 65534
+        seccompProfile:
+          type: RuntimeDefault
+---
+# Metrics-only Service: ExternalDNS has no Service of its own (nothing calls
+# it), but a ServiceMonitor needs Endpoints to scrape.
+apiVersion: v1
+kind: Service
+metadata:
+  name: external-dns-cloudflare-metrics
+  namespace: kube-system
+  labels:
+    app: external-dns-cloudflare
+spec:
+  type: ClusterIP
+  selector:
+    app: external-dns-cloudflare
+  ports:
+    - name: metrics
+      port: 7979
+      targetPort: metrics

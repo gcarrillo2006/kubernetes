@@ -1,0 +1,88 @@
+# Prometheus exporter for the Valkey StatefulSet behind reward-program.
+#
+# redis_exporter speaks the RESP protocol and works unchanged against Valkey
+# (Valkey is a Redis 7.2 fork and the INFO output it parses is identical).
+# Standalone Deployment for the same reason as the Postgres exporter: the
+# reward-program manifests are not in this repo.
+#
+# The Valkey StatefulSet currently runs with no auth configured, so no Secret
+# is needed. If a requirepass is ever set, add:
+#     env:
+#       - name: REDIS_PASSWORD
+#         valueFrom:
+#           secretKeyRef: {name: valkey-exporter, key: REDIS_PASSWORD}
+#
+#   kubectl apply -f k8s/monitoring/exporters/valkey-exporter.yaml
+#
+# The matching ServiceMonitor is in k8s/monitoring/servicemonitors.yaml.
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: valkey-exporter
+  namespace: reward-program
+  labels:
+    app: valkey-exporter
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: valkey-exporter
+  template:
+    metadata:
+      labels:
+        app: valkey-exporter
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 59000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: valkey-exporter
+          image: oliver006/redis_exporter:v1.91.1
+          args:
+            # The Service is headless, which is fine - the exporter resolves it
+            # to the single pod behind it.
+            - --redis.addr=redis://valkey.reward-program.svc:6379
+          ports:
+            - containerPort: 9121
+              name: metrics
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          readinessProbe:
+            httpGet:
+              path: /
+              port: metrics
+            initialDelaySeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /
+              port: metrics
+            initialDelaySeconds: 10
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: valkey-exporter
+  namespace: reward-program
+  labels:
+    app: valkey-exporter
+spec:
+  type: ClusterIP
+  selector:
+    app: valkey-exporter
+  ports:
+    - name: metrics
+      port: 9121
+      targetPort: metrics

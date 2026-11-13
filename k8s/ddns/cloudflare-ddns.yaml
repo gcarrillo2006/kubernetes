@@ -1,0 +1,75 @@
+# Dynamic DNS: keeps the hostnames listed in DOMAINS pointed at this
+# cluster's current public IP, using favonia/cloudflare-ddns (actively
+# maintained, minimal footprint, no cluster-API access needed).
+#
+# Auth: reuses the cloudflare-api-token Secret in the kube-system namespace
+# (created per the setup steps in k8s/externaldns/externaldns-cloudflare.yaml)
+# (Zone:DNS:Edit token for homelab.test). Nothing new to provision, and no
+# secret is defined here - this manifest only maps that Secret's
+# CF_API_TOKEN key onto the CLOUDFLARE_API_TOKEN env var this image expects.
+# Create that Secret first if you haven't already.
+#
+# The A record is created automatically on first run if it doesn't exist yet.
+# PROXIED is left "false" to match the existing --cloudflare-proxied default
+# in externaldns-cloudflare.yaml; flip to "true" for orange-cloud proxying.
+# IP6_PROVIDER is "none" since only an IPv4 (A) record is wanted here - set
+# it to "cloudflare" (and add an AAAA-capable DOMAINS entry) if IPv6 dual
+# stack is needed later.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cloudflare-ddns
+  namespace: kube-system
+spec:
+  # Deliberately a singleton, and deliberately without a PodDisruptionBudget
+  # (see k8s/pdb/README.md): two replicas would both be reconciling the same
+  # A records against the Cloudflare API. Being evicted during a node upgrade
+  # costs at most one UPDATE_CRON interval (5m) of staleness on an IP that
+  # rarely changes, so there is nothing here worth protecting.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: cloudflare-ddns
+  template:
+    metadata:
+      labels:
+        app: cloudflare-ddns
+    spec:
+      # Talks only to the Cloudflare API, never to the Kubernetes API.
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: cloudflare-ddns
+          image: favonia/cloudflare-ddns:1
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          env:
+            - name: CLOUDFLARE_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: cloudflare-api-token
+                  key: CF_API_TOKEN
+            - name: DOMAINS
+              value: "grafana.homelab.test,prometheus.homelab.test"
+            - name: PROXIED
+              value: "false"
+            - name: IP6_PROVIDER
+              value: "none"
+            - name: UPDATE_CRON
+              value: "@every 5m"
+          resources:
+            requests:
+              cpu: 5m
+              memory: 32Mi
+            limits:
+              memory: 64Mi

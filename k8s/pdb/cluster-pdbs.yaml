@@ -1,0 +1,78 @@
+# PodDisruptionBudgets for workloads that are already running 2+ replicas but
+# whose Deployments are not defined anywhere in this repo, so there is no
+# component manifest to attach them to:
+#
+#   coredns             - kubeadm cluster addon
+#   snapshot-controller - upstream external-snapshotter manifest, kubectl-applied
+#   reward-program      - application, deployed from its own repo
+#
+# Everything else that gets a PDB gets it from its own chart, configured in
+# that component's values file (see k8s/pdb/README.md for the full map).
+#
+#   kubectl apply -f k8s/pdb/cluster-pdbs.yaml
+#
+# WHY THESE AND NOT EVERYTHING: a PDB only ever *delays* an eviction, it never
+# reschedules anything. With a single replica, minAvailable: 1 does not keep
+# the pod up - it makes `kubectl drain` block forever on that one pod, because
+# no eviction can ever satisfy the budget. So a PDB is only written here for
+# workloads that (a) run 2+ replicas and (b) can actually be rescheduled onto
+# another node. See k8s/pdb/README.md for the workloads that fail (b) because
+# they hold a topolvm volume.
+#
+# unhealthyPodEvictionPolicy: AlwaysAllow is set on every budget below. The
+# default (IfHealthyBudget) refuses to evict a pod that is not Ready unless
+# the budget is otherwise satisfied, which is exactly backwards during a node
+# upgrade: a crash-looping pod on the node you are draining would pin the
+# drain in place. AlwaysAllow lets an already-broken pod be evicted while
+# still protecting the healthy ones. GA since Kubernetes 1.31; this cluster
+# runs 1.35.
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: coredns
+  namespace: kube-system
+spec:
+  # 2 replicas, so this permits exactly one at a time to be evicted. Cluster
+  # DNS is the one thing whose brief total absence turns a routine node drain
+  # into a cluster-wide outage, so it is the most valuable budget here.
+  minAvailable: 1
+  unhealthyPodEvictionPolicy: AlwaysAllow
+  selector:
+    matchLabels:
+      k8s-app: kube-dns
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: snapshot-controller
+  namespace: kube-system
+spec:
+  # Leader-elected: only one of the two replicas is doing work at any moment,
+  # so this is about keeping a warm standby on another node rather than about
+  # capacity. Without it both replicas could be evicted together and volume
+  # snapshot requests would queue until one got rescheduled.
+  minAvailable: 1
+  unhealthyPodEvictionPolicy: AlwaysAllow
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: snapshot-controller
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: reward-program
+  namespace: reward-program
+spec:
+  # The only user-facing HTTP workload in the cluster that is actually
+  # replicated, so it is also the only one a drain can move without downtime.
+  #
+  # NOTE: this protects the stateless web tier only. Its postgres and valkey
+  # StatefulSets are single-replica on topolvm volumes pinned to
+  # kube-agent-gpu-01 - draining that node takes the database down no matter
+  # what is written here. See k8s/pdb/README.md.
+  minAvailable: 1
+  unhealthyPodEvictionPolicy: AlwaysAllow
+  selector:
+    matchLabels:
+      app: reward-program
