@@ -1,0 +1,117 @@
+# ServiceMonitors for components that do not ship one of their own.
+#
+# Convention in this repo: a component's *exposure* (container port, env var,
+# Service) lives with that component's manifest or values file; every
+# hand-written ServiceMonitor lives here, so there is one place that answers
+# "what does Prometheus scrape?".
+#
+# Components NOT in this file because their own chart creates the monitor
+# (see the values files for the flags that enable it):
+#   cilium agent / operator / envoy / hubble  k8s/cilium/cilium-values.yaml
+#   cert-manager                              k8s/cert-manager/cert-manager-values.yaml
+#   kyverno admission / background /          k8s/kyverno/kyverno-values.yaml
+#     reports / cleanup controllers           (alerts: k8s/kyverno/kyverno-monitoring.yaml)
+#   topolvm controller / node / lvmd          k8s/topolvm/topo-values.yaml
+#   node-feature-discovery                    k8s/nvidia/node-feature-discovery-values.yaml
+#   nvidia-dcgm-exporter, gpu-operator        k8s/nvidia/gpu-operator-values.yaml
+#   apiserver, kubelet/cAdvisor, CoreDNS,     k8s/monitoring/kube-prometheus-stack-values.yaml
+#   kube-state-metrics, node-exporter
+#
+# Prometheus is configured with serviceMonitorSelectorNilUsesHelmValues: false,
+# so no release label is needed on these objects and they are picked up from
+# any namespace.
+#
+#   kubectl apply -f k8s/monitoring/servicemonitors.yaml
+---
+# ExternalDNS (Cloudflare instance). external_dns_registry_errors_total and
+# external_dns_source_errors_total are the ones that matter: a silent failure
+# here means new Gateways/Ingresses stop getting DNS records.
+# Service added in k8s/externaldns/externaldns-cloudflare.yaml.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: external-dns-cloudflare
+  namespace: kube-system
+spec:
+  selector:
+    matchLabels:
+      app: external-dns-cloudflare
+  namespaceSelector:
+    matchNames: [kube-system]
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: 60s
+---
+# Private registry. distribution serves these only from its debug listener,
+# enabled via REGISTRY_HTTP_DEBUG_* in k8s/registry/registry.yaml.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: registry
+  namespace: registry
+spec:
+  selector:
+    matchLabels:
+      app: registry
+  namespaceSelector:
+    matchNames: [registry]
+  endpoints:
+    - port: debug
+      path: /metrics
+      interval: 60s
+---
+# vLLM. Already serves Prometheus metrics on its API port with no extra
+# configuration - vllm:num_requests_running, vllm:time_to_first_token_seconds
+# and vllm:gpu_cache_usage_perc are the useful ones, and they pair with the
+# DCGM metrics from the same node.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: vllm
+  namespace: llm-serving
+spec:
+  selector:
+    matchLabels:
+      app: vllm-architect
+  namespaceSelector:
+    matchNames: [llm-serving]
+  endpoints:
+    - port: architect-api
+      path: /metrics
+      interval: 30s
+---
+# Postgres behind reward-program, via the sidecar-less exporter Deployment in
+# k8s/monitoring/exporters/postgres-exporter.yaml.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: postgres-exporter
+  namespace: reward-program
+spec:
+  selector:
+    matchLabels:
+      app: postgres-exporter
+  namespaceSelector:
+    matchNames: [reward-program]
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: 30s
+---
+# Valkey behind reward-program, via k8s/monitoring/exporters/valkey-exporter.yaml.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: valkey-exporter
+  namespace: reward-program
+spec:
+  selector:
+    matchLabels:
+      app: valkey-exporter
+  namespaceSelector:
+    matchNames: [reward-program]
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: 30s

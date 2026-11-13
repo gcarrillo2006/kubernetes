@@ -1,0 +1,30 @@
+# helm repo add csi-driver-nfs https://raw.githubusercontent.com/kubernetes-csi/csi-driver-nfs/master/charts
+# helm upgrade --install csi-driver-nfs csi-driver-nfs/csi-driver-nfs -n kube-system --version 4.13.5
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: nfs
+provisioner: nfs.csi.k8s.io
+parameters:
+  server: x.x.x.x
+  share: /srv/nfs
+  subDir: ${pvc.metadata.namespace}/${pvc.metadata.name}
+  onDelete: retain              # keep the folder if the PVC is deleted
+reclaimPolicy: Retain
+volumeBindingMode: Immediate
+mountOptions: [nfsvers=4.2, hard]
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: nfs-node
+provisioner: nfs.csi.k8s.io
+parameters:
+  server: x.x.x.x
+  share: /srv/nfs
+  subDir: ${pvc.metadata.namespace}/${pvc.metadata.name}
+  onDelete: retain
+reclaimPolicy: Retain
+volumeBindingMode: Immediate
+allowVolumeExpansion: true
+mountOptions: [nfsvers=4.2, hard]

@@ -1,0 +1,90 @@
+# Shadowsocks server exposed through a LoadBalancer Service.
+#
+# The password is NOT stored in this repo. Create the Secret out-of-band
+# before applying:
+#   kubectl create namespace shadowsocks
+#   kubectl create secret generic shadowsocks-secret -n shadowsocks \
+#     --from-literal=password="$(openssl rand -base64 24)"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shadowsocks-server
+  namespace: shadowsocks
+  labels:
+    app: shadowsocks
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: shadowsocks
+  template:
+    metadata:
+      labels:
+        app: shadowsocks
+    spec:
+      # ss-server talks to its clients and the internet, never the API server.
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: shadowsocks
+        # NOTE: still :latest - see the pinning note in the hardening summary.
+        image: shadowsocks/shadowsocks-libev:latest
+        env:
+        - name: PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: shadowsocks-secret
+              key: password
+        - name: METHOD
+          value: "aes-256-gcm"
+        - name: SERVER_PORT
+          value: "8388"
+        # Optional: Fast open speeds up handshake performance if your K8s node supports it
+        - name: ARGS
+          value: "--fast-open"
+        # ss-server binds 8388, above the privileged range, so it needs no
+        # capabilities at all once it is not running as root.
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: ["ALL"]
+        ports:
+        - containerPort: 8388
+          name: ss-tcp
+          protocol: TCP
+        - containerPort: 8388
+          name: ss-udp
+          protocol: UDP
+        resources:
+          limits:
+            cpu: "200m"
+            memory: "128Mi"
+          requests:
+            cpu: "50m"
+            memory: "64Mi"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: shadowsocks-service
+  namespace: shadowsocks
+spec:
+  type: LoadBalancer
+  selector:
+    app: shadowsocks
+  ports:
+  - name: ss-tcp
+    port: 8388
+    targetPort: 8388
+    protocol: TCP
+  - name: ss-udp
+    port: 8388
+    targetPort: 8388
+    protocol: UDP

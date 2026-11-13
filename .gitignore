@@ -1,0 +1,20 @@
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Secrets - never commit these. Create Secrets out-of-band with
+# `kubectl create secret ...` (see README.md).
+*.secret.yaml
+*-secret.yaml
+secrets/
+.env
+.env.*
+htpasswd
+*.htpasswd
+kubeconfig
+*.kubeconfig
+*.pem
+*.key
+*.crt

@@ -1,0 +1,269 @@
+# Private OCI/Docker registry (distribution/distribution v3, the successor to
+# registry:2 - same REGISTRY_* config env vars). Exposed via Cilium's native
+# Gateway API controller (GatewayClass "cilium", defined in
+# k8s/gateway-api/gatewayapi.yaml) rather than Traefik, since this only needs
+# a single TLS-terminated HTTPS listener and lets us dogfood the Gateway API
+# CRDs that were upgraded to v1.6.1 for Cilium 1.20 compatibility.
+#
+# Push/pull auth uses the registry's built-in htpasswd auth. Create the
+# credentials out-of-band - do NOT commit the htpasswd file or a plaintext
+# password to git:
+#   htpasswd -Bbn <username> '<password>' > /tmp/htpasswd
+#   kubectl create secret generic registry-htpasswd \
+#     --namespace registry \
+#     --from-file=htpasswd=/tmp/htpasswd
+#   rm /tmp/htpasswd
+#
+# Any pod in another namespace that needs to pull from this registry needs a
+# matching imagePullSecret:
+#   kubectl create secret docker-registry registry-pull-secret \
+#     --namespace <ns> \
+#     --docker-server=registry.homelab.test \
+#     --docker-username=<username> --docker-password='<password>'
+#
+# The Gateway exposes both 443 (TLS) and 80 (plain HTTP) as a backup, since
+# the router has an unresolved issue intermittently blocking port 443 to this
+# Gateway's BGP-advertised VIP. On any Docker client that needs the HTTP
+# fallback, add this to /etc/docker/daemon.json (or Docker Desktop's daemon
+# config) and restart the daemon - Docker tries HTTPS first and only falls
+# back to plain HTTP for hosts listed here:
+#   { "insecure-registries": ["registry.homelab.test"] }
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: registry
+#---
+#apiVersion: v1
+#kind: PersistentVolumeClaim
+#metadata:
+#  name: registry-data
+#  namespace: registry
+#spec:
+#  accessModes:
+#    - ReadWriteOnce
+#  storageClassName: topolvm-hdd
+#  resources:
+#    requests:
+#      storage: 50Gi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: registry-data-nfs
+  namespace: registry
+spec:
+  accessModes:
+    - ReadWriteMany
+  storageClassName: nfs
+  resources:
+    requests:
+      storage: 50Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: registry
+  namespace: registry
+spec:
+  # No PodDisruptionBudget for this Deployment - see k8s/pdb/README.md.
+  # It could not help: the registry-data PVC is topolvm, so this pod is bound
+  # to the one node carrying storage=topolvm-capable and cannot be moved
+  # anywhere else. A minAvailable: 1 budget would only make `kubectl drain`
+  # of that node hang forever instead of finishing with the registry briefly
+  # down. Pull/push fails for the length of the reboot; that is the accepted
+  # tradeoff until a second node is labelled topolvm-capable.
+  replicas: 1 # filesystem storage driver isn't safe for concurrent writers from multiple replicas
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: registry
+  template:
+    metadata:
+      labels:
+        app: registry
+    spec:
+      # distribution talks to its storage backend and nothing else; it has no
+      # reason to hold a Kubernetes API token.
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        # WARNING: this does NOT relabel the volume on topolvm-hdd, despite
+        # what you would expect. TopoLVM's CSIDriver declares
+        #   fsGroupPolicy: ReadWriteOnceWithFSType
+        # so kubelet applies fsGroup only when the volume has an fsType - and
+        # topolvm-hdd sets no csi.storage.k8s.io/fstype parameter, so the PV
+        # records spec.csi.fsType as empty and kubelet skips fsGroup silently.
+        #
+        # This bit us on 2026-09-25: the data tree had been created by an
+        # earlier root-running registry as 0755 root:root. After the switch to
+        # uid 65532 the pod could still READ everything (others=r-x) and write
+        # at the mount root (0777), so it looked healthy - but every blob
+        # upload failed with "mkdir .../_uploads/<id>: permission denied",
+        # because 65532 has no write bit on a root-owned 0755 directory.
+        # Fixed by a one-time `chown -R 65532:65532` over the volume from a
+        # root helper pod pinned to the same node.
+        #
+        # Keep this line: it is correct intent and would take effect if the
+        # StorageClass ever gains an fstype. But do not rely on it to fix
+        # ownership - verify a WRITE (not just ls) after any uid change here.
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: registry
+          image: registry:3
+          ports:
+            - containerPort: 5000
+              name: http
+            - containerPort: 5001
+              name: debug
+          env:
+            - name: REGISTRY_AUTH
+              value: htpasswd
+            - name: REGISTRY_AUTH_HTPASSWD_REALM
+              value: "Registry Realm"
+            - name: REGISTRY_AUTH_HTPASSWD_PATH
+              value: /auth/htpasswd
+            # distribution serves Prometheus metrics only from its separate
+            # debug listener, never from the main :5000 API port. The debug
+            # port is unauthenticated, so it is deliberately left off the
+            # Gateway/HTTPRoute and only reachable in-cluster.
+            - name: REGISTRY_HTTP_DEBUG_ADDR
+              value: ":5001"
+            - name: REGISTRY_HTTP_DEBUG_PROMETHEUS_ENABLED
+              value: "true"
+            - name: REGISTRY_HTTP_DEBUG_PROMETHEUS_PATH
+              value: /metrics
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 1Gi
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/registry
+            - name: auth
+              mountPath: /auth
+              readOnly: true
+            # distribution buffers uploads here before committing them to the
+            # storage driver, so it stays writable under a read-only rootfs.
+            - name: tmp
+              mountPath: /tmp
+          # Probe TCP only: with auth enabled, GET /v2/ returns 401 (server is
+          # up but request is unauthenticated), which kubelet's httpGet probe
+          # would treat as a failure.
+          readinessProbe:
+            tcpSocket:
+              port: 5000
+            initialDelaySeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: 5000
+            initialDelaySeconds: 10
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: registry-data-nfs
+        - name: auth
+          secret:
+            secretName: registry-htpasswd
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: registry
+  namespace: registry
+  labels:
+    app: registry # selected by the ServiceMonitor in k8s/monitoring/servicemonitors.yaml
+spec:
+  selector:
+    app: registry
+  ports:
+    - name: http
+      port: 5000
+      targetPort: http
+    - name: debug
+      port: 5001
+      targetPort: debug
+  type: ClusterIP
+---
+# DNS-01 avoids exposing anything to the internet for issuance - reuses the
+# existing letsencrypt-cloudflare ClusterIssuer (k8s/cert-manager/cloudflare-issuer.yaml).
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: registry-tls
+  namespace: registry
+spec:
+  secretName: registry-tls
+  dnsNames:
+    - registry.homelab.test
+  issuerRef:
+    name: letsencrypt-cloudflare
+    kind: ClusterIssuer
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: registry-gateway
+  namespace: registry
+spec:
+  gatewayClassName: cilium
+  infrastructure:
+    labels:
+      # Matches the Service selector in the CiliumBGPAdvertisement in
+      # k8s/cilium/cilium.yaml, so the LoadBalancer IP Cilium allocates for
+      # this Gateway (from cilium-ip-pool) actually gets advertised over BGP.
+      cilium.io/ingress: "true"
+  listeners:
+    - name: https
+      protocol: HTTPS
+      port: 443
+      hostname: registry.homelab.test
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - name: registry-tls
+      allowedRoutes:
+        kinds:
+          - kind: HTTPRoute
+    # Plain HTTP backup path: the router has an unresolved, intermittent issue
+    # blocking port 443 specifically to this Gateway's BGP-advertised VIP
+    # (port 80 to the same VIP is unaffected). Docker/containerd clients with
+    # this host in insecure-registries try HTTPS first and fall back to this
+    # automatically, so pushes/pulls keep working when 443 is blocked.
+    - name: http
+      protocol: HTTP
+      port: 80
+      hostname: registry.homelab.test
+      allowedRoutes:
+        kinds:
+          - kind: HTTPRoute
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: registry
+  namespace: registry
+  annotations:
+    external-dns.alpha.kubernetes.io/cloudflare: "true"
+spec:
+  parentRefs:
+    - name: registry-gateway
+  hostnames:
+    - registry.homelab.test
+  rules:
+    - backendRefs:
+        - name: registry
+          port: 5000

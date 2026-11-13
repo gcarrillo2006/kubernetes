@@ -1,0 +1,146 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vllm-architect-3090
+  namespace: llm-serving
+  labels:
+    app: vllm-architect
+spec:
+  replicas: 1
+  # There is exactly one GPU in this cluster and this pod holds it.
+  # A RollingUpdate would round maxSurge up to 1 and maxUnavailable
+  # down to 0, so it would try to start the replacement while the
+  # old pod still owns nvidia.com/gpu - the new pod stays Pending
+  # forever and the rollout never completes. Recreate frees the GPU
+  # first, at the cost of a model-reload window.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: vllm-architect
+  template:
+    metadata:
+      labels:
+        app: vllm-architect
+    spec:
+      dnsPolicy: "None"
+      dnsConfig:
+        nameservers:
+          - 8.8.8.8
+          - 1.1.1.1
+      runtimeClassName: nvidia # Use NVIDIA Container Runtime for GPU access
+      # These pods serve models; they never call the Kubernetes API.
+      automountServiceAccountToken: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: vllm-container
+        image: vllm/vllm-openai:latest # VLLM image with CUDA 13.x support
+        imagePullPolicy: IfNotPresent
+        args:
+          - "--model"
+          - "cyankiwi/Qwen3.8-27B-AWQ-INT4"
+          - "--kv-cache-dtype"
+          - "fp8" # Cuts KV cache memory footprint exactly in half
+          - "--enforce-eager"
+          - "--language-model-only" # Disables memory-mapped prefill to avoid OOM
+          - "--max-model-len"
+          - "24576" # Restricts context to 20K to avoid OOM initialization panic
+          - "--gpu-memory-utilization"
+          - "0.96" # Claims 96% of the VRAM remaining after weights load
+          - "--reasoning-parser"
+          - "qwen3" # Enables native Qwen3.6 long-form CoT parsing
+          - "--port"
+          - "30000"
+          - "--host"
+          - "0.0.0.0"
+        env:
+        - name: VLLM_ATTENTION_BACKEND
+          value: "FLASH_ATTN"
+        - name: HUGGING_FACE_HUB_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: hf-token-secret
+              key: token
+
+        ports:
+        - containerPort: 30000
+          name: architect-api
+
+        # 3. Liveness/Readiness probes ensure traffic only hits the model when loaded
+        startupProbe:
+          httpGet:
+            path: /v1/models
+            port: architect-api
+          initialDelaySeconds: 100  # Wait 100 seconds before attempting the first check
+          periodSeconds: 20        # Re-verify progress every 20 seconds
+          failureThreshold: 15     # Allow up to 15 failures (15 * 20s = 5 minutes total boot runway)
+
+        readinessProbe:
+          httpGet:
+            path: /v1/models
+            port: architect-api
+          periodSeconds: 10
+          timeoutSeconds: 5
+
+        livenessProbe:
+          httpGet:
+            path: /v1/models
+            port: architect-api
+          initialDelaySeconds: 20
+          timeoutSeconds: 10
+          periodSeconds: 30
+
+        resources:
+          limits:
+            cpu: "4"
+            memory: 12Gi
+            nvidia.com/gpu: "1" # Attaches 1 RTX 3090 GPU via NVIDIA Device Plugin
+          requests:
+            cpu: "2"
+            memory: 6Gi
+            nvidia.com/gpu: "1"
+
+        # Deliberately *not* runAsNonRoot / readOnlyRootFilesystem: these images
+        # cache weights under /root/.cache and torch compiles kernels onto the
+        # root filesystem at startup. Dropping capabilities and blocking
+        # privilege escalation costs the GPU runtime nothing.
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
+        # 4. Use shared memory to prevent PyTorch/CUDA shared memory crashes
+        volumeMounts:
+        - mountPath: /dev/shm
+          name: dshm
+        - mountPath: /root/.cache
+          name: cache-volume
+
+      volumes:
+      - name: dshm
+        emptyDir:
+          medium: Memory
+      - name: cache-volume
+        persistentVolumeClaim:
+          claimName: vllm-model-cache-pvc-nfs
+---
+# This Service already existed in-cluster but had never been committed. Added
+# here so the label the ServiceMonitor in k8s/monitoring/servicemonitors.yaml
+# selects on is version-controlled along with the Deployment. vLLM serves
+# /metrics on the same port as its OpenAI API.
+apiVersion: v1
+kind: Service
+metadata:
+  name: vllm-service
+  namespace: llm-serving
+  labels:
+    app: vllm-architect
+spec:
+  type: ClusterIP
+  selector:
+    app: vllm-architect
+  ports:
+    - name: architect-api
+      port: 80
+      targetPort: 30000

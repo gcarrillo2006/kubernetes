@@ -1,0 +1,246 @@
+# Default-deny network policies for the application namespaces.
+#
+# These are CiliumNetworkPolicy rather than networking.k8s.io/v1 NetworkPolicy
+# on purpose. Traffic from a Cilium Gateway/Ingress does not reach a backend
+# pod with the client's identity - it arrives from the cilium-envoy proxy,
+# which carries the reserved "ingress" identity. Plain NetworkPolicy has no way
+# to name that, so a stock default-deny silently blackholes every Gateway route
+# in this cluster. Cilium's fromEntities handles it directly.
+#
+# Entities used below:
+#   ingress              cilium-envoy, i.e. anything arriving via a Gateway or
+#                        Ingress (k8s/registry, k8s/monitoring, reward-program)
+#   host / remote-node   the kubelet on this node and on the others. Required
+#                        for liveness/readiness probes, which originate in the
+#                        node's netns, not in a pod. Forgetting these is the
+#                        usual reason a "correct" policy makes pods go
+#                        CrashLoopBackOff on their first probe.
+#   world                anything outside the cluster
+#
+# Cilium semantics: an endpoint selected by a policy that carries ANY ingress
+# rule is default-deny for ingress, and likewise for egress. A section that is
+# absent is left unrestricted - so the policies below that omit "egress" only
+# constrain inbound traffic.
+#
+# Deliberately NOT covered, because the blast radius outweighs the benefit:
+#   kube-system      cilium, coredns and the operator; a wrong rule here takes
+#                    the cluster's networking down with it
+#   monitoring       Prometheus scrapes every namespace, so a default-deny
+#                    egress would have to re-enumerate the whole cluster
+#   cert-manager, gateway-system, reward-program, and argocd once deployed
+#
+# Roll these out ONE AT A TIME and verify between each:
+#   kubectl apply -f k8s/security/networkpolicies.yaml
+#   kubectl -n <ns> get pods -w          # probes still passing?
+#   cilium monitor --type drop           # (on a node) what is actually dropped
+# To back a single policy out:
+#   kubectl -n <ns> delete ciliumnetworkpolicy <name>
+---
+# telnyx-sms: public webhook receiver. Inbound only from the reward-program
+# Gateway; outbound only to the Telnyx API over 443.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: telnyx-sms
+  namespace: telnyx-sms
+spec:
+  endpointSelector: {}
+  ingress:
+    # sms.homelab.test, via the reward-program Gateway's envoy.
+    - fromEntities:
+        - ingress
+      toPorts:
+        - ports:
+            - port: "8080"
+              protocol: TCP
+    # kubelet probes /healthz on the app port.
+    - fromEntities:
+        - host
+        - remote-node
+      toPorts:
+        - ports:
+            - port: "8080"
+              protocol: TCP
+    # Prometheus scrapes the separate metrics listener, never the app port.
+    - fromEndpoints:
+        - matchLabels:
+            io.kubernetes.pod.namespace: monitoring
+      toPorts:
+        - ports:
+            - port: "8081"
+              protocol: TCP
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            io.kubernetes.pod.namespace: kube-system
+            k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: UDP
+            - port: "53"
+              protocol: TCP
+    # api.telnyx.com for outbound sends.
+    - toEntities:
+        - world
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+---
+# registry: the only writer is a Gateway route; the only other legitimate
+# client is containerd on the nodes pulling images.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: registry
+  namespace: registry
+spec:
+  endpointSelector: {}
+  ingress:
+    # registry.homelab.test, through registry-gateway's envoy.
+    - fromEntities:
+        - ingress
+      toPorts:
+        - ports:
+            - port: "5000"
+              protocol: TCP
+    # Two distinct things arrive from the node netns and both matter:
+    # the kubelet's TCP probes, and containerd pulling images for every pod
+    # in the cluster that uses registry.homelab.test.
+    - fromEntities:
+        - host
+        - remote-node
+      toPorts:
+        - ports:
+            - port: "5000"
+              protocol: TCP
+    # The debug listener is unauthenticated, so it stays reachable only from
+    # Prometheus - never from the Gateway. See k8s/registry/registry.yaml.
+    - fromEndpoints:
+        - matchLabels:
+            io.kubernetes.pod.namespace: monitoring
+      toPorts:
+        - ports:
+            - port: "5001"
+              protocol: TCP
+  egress:
+    # Storage is a local topolvm volume, so DNS is genuinely all it needs.
+    - toEndpoints:
+        - matchLabels:
+            io.kubernetes.pod.namespace: kube-system
+            k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: UDP
+            - port: "53"
+              protocol: TCP
+---
+# llm-serving: the model servers hold a HuggingFace token and sit on the GPU
+# node. Inbound is the Gateway and Prometheus; outbound is HuggingFace.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: llm-serving
+  namespace: llm-serving
+spec:
+  endpointSelector: {}
+  ingress:
+    - fromEntities:
+        - ingress
+      toPorts:
+        - ports:
+            - port: "30000"
+              protocol: TCP
+            - port: "30001"
+              protocol: TCP
+    # Startup/readiness/liveness probes hit /v1/models, and these pods take
+    # minutes to become ready - a blocked probe here looks like a model that
+    # failed to load.
+    - fromEntities:
+        - host
+        - remote-node
+      toPorts:
+        - ports:
+            - port: "30000"
+              protocol: TCP
+            - port: "30001"
+              protocol: TCP
+    # vLLM serves Prometheus metrics on the same port as its API.
+    - fromEndpoints:
+        - matchLabels:
+            io.kubernetes.pod.namespace: monitoring
+      toPorts:
+        - ports:
+            - port: "30000"
+              protocol: TCP
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            io.kubernetes.pod.namespace: kube-system
+            k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: UDP
+            - port: "53"
+              protocol: TCP
+    # huggingface.co + its CDN, for weights not already in the cache PVC.
+    - toEntities:
+        - world
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+---
+# shadowsocks: this is the one workload in the cluster whose egress is, by
+# design, chosen by whoever is on the other end of the tunnel. Today a
+# compromised or simply abused proxy pod can reach the Kubernetes API, the
+# registry, Grafana and every host on the LAN.
+#
+# The toCIDRSet below turns it into an internet-only proxy: 0.0.0.0/0 minus
+# every RFC1918 range, which covers the pod CIDR, the node
+# network (x.x.x.x/24) and the LoadBalancer pool (x.x.x.x/28).
+#
+# NOTE: if you use this tunnel to reach the homelab LAN from outside, that
+# stops working here - drop the matching range from "except" to allow it back,
+# rather than removing the egress rule wholesale.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: shadowsocks
+  namespace: shadowsocks
+spec:
+  endpointSelector: {}
+  ingress:
+    # Public proxy: clients come from the internet via the LoadBalancer VIP.
+    - fromEntities:
+        - world
+        - host
+        - remote-node
+      toPorts:
+        - ports:
+            - port: "8388"
+              protocol: TCP
+            - port: "8388"
+              protocol: UDP
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            io.kubernetes.pod.namespace: kube-system
+            k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: UDP
+            - port: "53"
+              protocol: TCP
+    - toCIDRSet:
+        - cidr: 0.0.0.0/0
+          except:
+            - 10.0.0.0/8
+            - 172.16.0.0/12
+            - 192.168.0.0/16
+            - 169.254.0.0/16
+            - 127.0.0.0/8

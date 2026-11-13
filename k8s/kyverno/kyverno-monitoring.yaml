@@ -1,0 +1,120 @@
+# Alerting for Kyverno.
+#
+#   kubectl apply -f k8s/kyverno/kyverno-monitoring.yaml
+#
+# Scraping itself is handled by the chart: the four *.serviceMonitor.enabled
+# flags in kyverno-values.yaml create the ServiceMonitors, and Prometheus is
+# configured with serviceMonitorSelectorNilUsesHelmValues: false, so they are
+# picked up from the kyverno namespace with no release label. That is the same
+# arrangement as cert-manager, cilium and topolvm - see the list at the top of
+# k8s/monitoring/servicemonitors.yaml.
+#
+# ruleSelectorNilUsesHelmValues is also false, so this PrometheusRule is
+# discovered without a release label.
+#
+# Grafana: Kyverno publishes an official dashboard as grafana.com ID 15987.
+# Rather than vendoring several thousand lines of JSON into this repo, import
+# it through the Grafana UI, or drop it in as a ConfigMap labelled
+# grafana_dashboard: "1" (the sidecar selector set in
+# k8s/monitoring/kube-prometheus-stack-values.yaml) if you want it in git.
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: kyverno
+  namespace: kyverno
+spec:
+  groups:
+    - name: kyverno.availability
+      rules:
+        # The admission controller sits in the API server's request path. If
+        # it is down AND any policy has failureAction Enforce with a Fail
+        # webhook, writes start failing cluster-wide - so this is the alert
+        # that matters most once anything is promoted out of Audit.
+        - alert: KyvernoAdmissionControllerDown
+          expr: up{namespace="kyverno"} == 0
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: Kyverno component {{ $labels.pod }} is not being scraped.
+            description: >-
+              {{ $labels.job }} in namespace kyverno has been down for 5
+              minutes. While the admission controller is down, policies are
+              not evaluated at all; if any policy is in Enforce mode with a
+              Fail webhook, admission requests are being rejected.
+
+        # Catches the case where Prometheus can scrape Kyverno fine but the
+        # policies themselves have been deleted or failed to load - the
+        # quiet failure mode, where everything looks green and nothing is
+        # actually being checked.
+        - alert: KyvernoNoPoliciesLoaded
+          expr: sum(kyverno_policy_rule_info_total) == 0
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: Kyverno has no policy rules loaded.
+            description: >-
+              kyverno_policy_rule_info_total is zero, so no ClusterPolicy
+              rules are active. Re-apply k8s/kyverno/policies.yaml.
+
+    - name: kyverno.health
+      rules:
+        # A rule that errors is not a rule that passes - it is a rule that
+        # silently protects nothing.
+        - alert: KyvernoPolicyRuleErrors
+          expr: increase(kyverno_policy_results_total{rule_result="error"}[15m]) > 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: Kyverno policy {{ $labels.policy_name }} is erroring.
+            description: >-
+              Rule {{ $labels.rule_name }} in policy {{ $labels.policy_name }}
+              returned errors in the last 15 minutes. An erroring rule
+              evaluates to neither pass nor fail, so whatever it was meant to
+              catch is going unchecked.
+
+        # Every mutating/validating webhook adds latency to every matching API
+        # write. Kyverno's own default timeout is 10s; p99 above 1s means the
+        # cluster is paying a real tax on admissions.
+        - alert: KyvernoAdmissionLatencyHigh
+          expr: |
+            histogram_quantile(
+              0.99,
+              sum by (le) (rate(kyverno_admission_review_duration_seconds_bucket[10m]))
+            ) > 1
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: Kyverno admission review p99 latency is above 1s.
+            description: >-
+              p99 end-to-end admission review latency has been over 1 second
+              for 15 minutes, which delays every create/update the webhook
+              matches.
+
+    - name: kyverno.violations
+      rules:
+        # Informational by design. Every policy currently ships as Audit, so
+        # failures are expected and this is a "go read the PolicyReports"
+        # nudge rather than a page. Tighten the threshold - or raise the
+        # severity - once the reports are clean and rules start moving to
+        # Enforce.
+        - alert: KyvernoPolicyViolationsSustained
+          expr: |
+            sum by (policy_name) (
+              increase(kyverno_policy_results_total{rule_result="fail"}[1h])
+            ) > 0
+          for: 1h
+          labels:
+            severity: info
+          annotations:
+            summary: Policy {{ $labels.policy_name }} is failing in audit mode.
+            description: >-
+              {{ $labels.policy_name }} recorded failures over the last hour.
+              Inspect them with:
+              kubectl get policyreport -A
+              Then either fix the workload or add a namespace exclusion in
+              k8s/kyverno/policies.yaml before promoting the rule to Enforce.

@@ -1,0 +1,143 @@
+# External access to the monitoring UIs, using the same pattern as
+# k8s/registry/registry.yaml: a Cilium Gateway (GatewayClass "cilium") whose
+# LoadBalancer VIP is BGP-advertised, TLS terminated by cilium-envoy with
+# certificates issued through the letsencrypt-cloudflare DNS-01 ClusterIssuer
+# (k8s/cert-manager/cloudflare-issuer.yaml).
+#
+# Three hostnames, deliberately NOT treated the same:
+#
+#   grafana.homelab.test      - published to public DNS (external-dns
+#                               annotation on the HTTPRoute). Grafana has its
+#                               own login, so this one is safe to resolve
+#                               publicly.
+#   prometheus.homelab.test   - no external-dns annotation, so no public DNS
+#   alertmanager.homelab.test   record is created. DNS-01 still issues a valid
+#                               certificate (it proves control of the zone, it
+#                               doesn't need the host to be reachable), so
+#                               these get real TLS while only being reachable
+#                               by pointing at the LAN VIP, e.g. via
+#                               /etc/hosts or an internal DNS override.
+#                               Neither UI authenticates its callers -
+#                               Prometheus exposes every metric in the cluster
+#                               and Alertmanager can silence alerts - so they
+#                               must not be published to the internet.
+#
+# Apply after the helm release exists (the HTTPRoutes reference its Services):
+#   kubectl apply -f k8s/monitoring/gateway.yaml
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: monitoring-tls
+  namespace: monitoring
+spec:
+  secretName: monitoring-tls
+  dnsNames:
+    - grafana.homelab.test
+    - prometheus.homelab.test
+    - alertmanager.homelab.test
+  issuerRef:
+    name: letsencrypt-cloudflare
+    kind: ClusterIssuer
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: monitoring
+  namespace: monitoring
+spec:
+  gatewayClassName: cilium
+  infrastructure:
+    labels:
+      # Matches the Service selector in the CiliumBGPAdvertisement in
+      # k8s/cilium/cilium.yaml, so the LoadBalancer IP Cilium allocates here
+      # actually gets advertised over BGP.
+      cilium.io/ingress: "true"
+  listeners:
+    - name: grafana-https
+      protocol: HTTPS
+      port: 443
+      hostname: grafana.homelab.test
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - name: monitoring-tls
+      allowedRoutes:
+        kinds:
+          - kind: HTTPRoute
+    - name: prometheus-https
+      protocol: HTTPS
+      port: 443
+      hostname: prometheus.homelab.test
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - name: monitoring-tls
+      allowedRoutes:
+        kinds:
+          - kind: HTTPRoute
+    - name: alertmanager-https
+      protocol: HTTPS
+      port: 443
+      hostname: alertmanager.homelab.test
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - name: monitoring-tls
+      allowedRoutes:
+        kinds:
+          - kind: HTTPRoute
+---
+# The only route annotated for external-dns: grafana.homelab.test gets a
+# public A record pointing at this Gateway's VIP.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: grafana
+  namespace: monitoring
+  annotations:
+    external-dns.alpha.kubernetes.io/cloudflare: "true"
+spec:
+  parentRefs:
+    - name: monitoring
+      sectionName: grafana-https
+  hostnames:
+    - grafana.homelab.test
+  rules:
+    - backendRefs:
+        - name: kube-prometheus-stack-grafana
+          port: 80
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: prometheus
+  namespace: monitoring
+  # No external-dns annotation on purpose - see the header.
+spec:
+  parentRefs:
+    - name: monitoring
+      sectionName: prometheus-https
+  hostnames:
+    - prometheus.homelab.test
+  rules:
+    - backendRefs:
+        - name: kube-prometheus-stack-prometheus
+          port: 9090
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: alertmanager
+  namespace: monitoring
+  # No external-dns annotation on purpose - see the header.
+spec:
+  parentRefs:
+    - name: monitoring
+      sectionName: alertmanager-https
+  hostnames:
+    - alertmanager.homelab.test
+  rules:
+    - backendRefs:
+        - name: kube-prometheus-stack-alertmanager
+          port: 9093

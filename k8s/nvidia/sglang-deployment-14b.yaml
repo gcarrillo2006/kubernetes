@@ -1,0 +1,134 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sglang-architect-3090
+  namespace: llm-serving
+  labels:
+    app: sglang-architect
+spec:
+  replicas: 1
+  # There is exactly one GPU in this cluster and this pod holds it.
+  # A RollingUpdate would round maxSurge up to 1 and maxUnavailable
+  # down to 0, so it would try to start the replacement while the
+  # old pod still owns nvidia.com/gpu - the new pod stays Pending
+  # forever and the rollout never completes. Recreate frees the GPU
+  # first, at the cost of a model-reload window.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: sglang-architect
+  template:
+    metadata:
+      labels:
+        app: sglang-architect
+    spec:
+      runtimeClassName: nvidia # Use NVIDIA Container Runtime for GPU access
+      # These pods serve models; they never call the Kubernetes API.
+      automountServiceAccountToken: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: sglang-container
+        image: lmsysorg/sglang:v0.5.13 # SGLang image with CUDA 13.x support
+        imagePullPolicy: IfNotPresent
+
+        # 🌟 FIXED COMMAND LAYER: Points to absolute Python execution to bypass directory errors
+        command: ["sglang", "serve"]
+        args:
+        - "--model-path"
+        - "Qwen/Qwen2.5-Coder-14B-Instruct-AWQ"
+        - "--quantization"
+        - "awq_marlin"
+        #- "--disable-radix-cache"
+        - "--port"
+        - "30000"
+        - "--host"
+        - "0.0.0.0"
+        - "--served-model-name"
+        - "local-architect"
+        - "--context-length"
+        - "65536"
+        - "--mem-fraction-static"
+        - "0.80" # Uses 40% of GPU VRAM (40% + 35% = 75% total static allocation)
+        - "--kv-cache-dtype"
+        - "fp8_e4m3"
+        - "--attention-backend"
+        - "flashinfer"
+        #- "--tool-call-parser"
+        #- "qwen"
+        - "--chunked-prefill-size"
+        - "512"
+
+        env:
+        - name: SGLANG_ENABLE_OVERLAP
+          value: "false"
+        - name: SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN
+          value: "true"
+        - name: HUGGING_FACE_HUB_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: hf-token-secret
+              key: token
+
+        ports:
+        - containerPort: 30000
+          name: architect-api
+
+        # 3. Liveness/Readiness probes ensure traffic only hits the model when loaded
+        startupProbe:
+          httpGet:
+            path: /v1/models
+            port: architect-api
+          initialDelaySeconds: 90  # Wait 90 seconds before attempting the first check
+          periodSeconds: 20        # Re-verify progress every 20 seconds
+          failureThreshold: 15     # Allow up to 15 failures (15 * 20s = 5 minutes total boot runway)
+
+        readinessProbe:
+          httpGet:
+            path: /v1/models
+            port: architect-api
+          periodSeconds: 10
+          timeoutSeconds: 5
+
+        livenessProbe:
+          httpGet:
+            path: /v1/models
+            port: architect-api
+          initialDelaySeconds: 90
+          timeoutSeconds: 10
+          periodSeconds: 30
+
+        resources:
+          limits:
+            cpu: "6"
+            memory: 24Gi
+            nvidia.com/gpu: "1" # Attaches 1 RTX 3090 GPU via NVIDIA Device Plugin
+          requests:
+            cpu: "3"
+            memory: 12Gi
+            nvidia.com/gpu: "1"
+
+        # Deliberately *not* runAsNonRoot / readOnlyRootFilesystem: these images
+        # cache weights under /root/.cache and torch compiles kernels onto the
+        # root filesystem at startup. Dropping capabilities and blocking
+        # privilege escalation costs the GPU runtime nothing.
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
+        # 4. Use shared memory to prevent PyTorch/CUDA shared memory crashes
+        volumeMounts:
+        - mountPath: /dev/shm
+          name: dshm
+        - mountPath: /root/.cache
+          name: cache-volume
+
+      volumes:
+      - name: dshm
+        emptyDir:
+          medium: Memory
+      - name: cache-volume
+        persistentVolumeClaim:
+          claimName: sglang-model-cache-pvc
