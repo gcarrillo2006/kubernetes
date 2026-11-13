@@ -1,0 +1,53 @@
+# helm upgrade --install topolvm topolvm/topolvm \
+#   --namespace topolvm-system \
+#   --create-namespace \
+#   --version 17.3.0 \
+#   --values k8s/topolvm/topo-values.yaml
+
+## Install snapshot CRDs (v1 API)
+# kubectl apply -f https://raw.githubusercontent.com/kubernetes-csi/external-snapshotter/release-8.6/client/config/crd/snapshot.storage.k8s.io_volumesnapshotclasses.yaml
+# kubectl apply -f https://raw.githubusercontent.com/kubernetes-csi/external-snapshotter/release-8.6/client/config/crd/snapshot.storage.k8s.io_volumesnapshotcontents.yaml
+# kubectl apply -f https://raw.githubusercontent.com/kubernetes-csi/external-snapshotter/release-8.6/client/config/crd/snapshot.storage.k8s.io_volumesnapshots.yaml
+
+# Deploy the snapshot controller
+# kubectl apply -f https://raw.githubusercontent.com/kubernetes-csi/external-snapshotter/release-8.6/deploy/kubernetes/snapshot-controller/rbac-snapshot-controller.yaml
+# kubectl apply -f https://raw.githubusercontent.com/kubernetes-csi/external-snapshotter/release-8.6/deploy/kubernetes/snapshot-controller/setup-snapshot-controller.yaml
+
+# Prometheus scraping: the controller, node and lvmd components all already
+# listen on :8080/metrics (metrics.enabled is a chart default), so the
+# prometheus.podMonitor blocks below only add the PodMonitor objects. They
+# need the monitoring.coreos.com CRDs, so install k8s/monitoring first.
+#
+# topolvm is the only dynamic provisioner in this cluster and only
+# kube-agent-gpu-01 is topolvm-capable, so topolvm_volumegroup_available_bytes
+# from lvmd is the metric that tells you when the shared VG is about to run
+# out from under Prometheus, the registry and the model caches at once.
+
+# TopoLVM Node Agent Configuration (The daemonset that manages LVM)
+node:
+  nodeSelector:
+    storage: "topolvm-capable"
+  prometheus:
+    podMonitor:
+      enabled: true
+
+# The localized LVM daemon configuration
+lvmd:
+  managed: true
+  nodeSelector:
+    storage: "topolvm-capable"
+  deviceClasses:
+    - name: "hdd-pool"
+      volume-group: "topolvm-vg"
+      default: true
+  prometheus:
+    podMonitor:
+      enabled: true
+
+controller:
+  prometheus:
+    podMonitor:
+      enabled: true
+
+cert-manager:
+  enabled: false

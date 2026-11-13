@@ -1,0 +1,216 @@
+# metrics-server - the Kubernetes Metrics API (metrics.k8s.io).
+#
+# This is what backs `kubectl top node` / `kubectl top pod` and what the
+# HorizontalPodAutoscaler and VerticalPodAutoscaler read. It is NOT a
+# monitoring system and is not related to the Prometheus stack in
+# k8s/monitoring: it keeps only the latest sample per node/pod in memory, with
+# no history and no persistence. Prometheus answers "what did CPU do last
+# Tuesday"; metrics-server answers "what is this pod using right now, so the
+# autoscaler can act on it".
+#
+# Install:
+#   helm repo add metrics-server https://kubernetes-sigs.github.io/metrics-server/
+#   helm repo update
+#   helm upgrade --install metrics-server metrics-server/metrics-server \
+#     --namespace kube-system \
+#     --version 3.14.0 \
+#     --values k8s/metrics-server/metrics-server-values.yaml \
+#     --wait --timeout 10m
+#
+# Verify:
+#   kubectl get apiservice v1beta1.metrics.k8s.io   # should be AVAILABLE True
+#   kubectl top nodes
+#
+# ---------------------------------------------------------------------------
+# WHY --kubelet-insecure-tls IS SET (read before removing it)
+#
+# metrics-server scrapes each kubelet over HTTPS on :10250. To verify that
+# connection it needs the kubelet's serving certificate to be signed by a CA
+# it trusts - normally the cluster CA.
+#
+# This cluster's kubelets serve self-signed certificates. Verified
+# 2026-10-20 by reading the cert off two nodes:
+#     kube-server-01:10250  issuer=CN=kube-server-01-ca@1785195519
+#     kube-agent-01:10250   issuer=CN=kube-agent-01-ca@1785195970
+# Each node is its own one-off CA, because `serverTLSBootstrap` is not set in
+# the kubelet-config ConfigMap and there are no CSRs in the cluster.
+# (`rotateCertificates: true` is present but that governs the kubelet's
+# *client* cert, not the one it serves.)
+#
+# So metrics-server cannot validate them and would report every node as
+# "unable to fully scrape metrics ... x509: certificate signed by unknown
+# authority". --kubelet-insecure-tls makes it skip that verification.
+#
+# The exposure: metrics-server no longer authenticates the kubelet it is
+# talking to, so something able to intercept the pod->node:10250 path could
+# feed it fabricated resource figures. On this LAN that is a low risk, and it
+# is what virtually every kubeadm cluster runs with - but it is a real
+# weakening, not a formality, because an HPA acts on these numbers.
+#
+# The proper fix, when you want it (needs root on all 7 nodes, so it was not
+# done here):
+#   1. Add `serverTLSBootstrap: true` to /var/lib/kubelet/config.yaml on every
+#      node and restart kubelet. It will then request a serving cert from the
+#      cluster CA instead of minting its own.
+#   2. Approve the resulting CSRs: `kubectl get csr`, then
+#      `kubectl certificate approve <name>` for each.
+#   3. Those certs rotate, and kube-controller-manager will NOT auto-approve
+#      the renewals, so install an approver (e.g. kubelet-csr-approver) or the
+#      metrics go stale the first time one expires. This step is the reason
+#      the insecure flag is so common - skipping it is worse than not starting.
+#   4. Drop --kubelet-insecure-tls below and re-run the helm upgrade.
+# ---------------------------------------------------------------------------
+
+# Pin the tag: the disallow-latest-tag Kyverno policy flags :latest, and an
+# unpinned Metrics API is a bad thing to have move under you.
+image:
+  tag: v0.9.0
+
+args:
+  # See the long note above. Removing this line without doing the
+  # serverTLSBootstrap work will break every scrape.
+  - --kubelet-insecure-tls
+
+# The chart's defaultArgs are kept as-is and are correct for this cluster:
+#   --cert-dir=/tmp                      (writable emptyDir; root fs is read-only)
+#   --kubelet-preferred-address-types=InternalIP,ExternalIP,Hostname
+#       InternalIP first matches how Cilium reports nodes
+#       (nodeAddressType: InternalIP in k8s/cilium/cilium-values.yaml).
+#   --kubelet-use-node-status-port
+#   --metric-resolution=15s
+
+## ---------------------------------------------------------------------------
+## Availability
+##
+## Two replicas, matching the convention used for cert-manager, kyverno,
+## kube-state-metrics, Prometheus and Alertmanager elsewhere in this repo.
+##
+## Both replicas independently scrape every kubelet and each serves the full
+## API; the APIService load-balances across them through the Service. There is
+## no leader election and no shared state - losing one is invisible to callers
+## beyond a single scrape interval. That also means the kubelet scrape load is
+## doubled, which is negligible at 7 nodes.
+##
+## Unlike Prometheus and Alertmanager this has no PVC, so it is not pinned to
+## the two topolvm-capable nodes and can be rescheduled anywhere.
+## ---------------------------------------------------------------------------
+replicas: 2
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+  # Lets a pod that is already failing readiness be evicted during a drain
+  # instead of pinning it in place - same reasoning as every other budget in
+  # this repo. See k8s/pdb/README.md.
+  unhealthyPodEvictionPolicy: AlwaysAllow
+
+# The chart sets no affinity of its own, so without this the scheduler may put
+# both replicas on one node - which satisfies the budget on paper while a
+# single node failure still takes the Metrics API out, and turns that node's
+# drain into evict-wait-evict instead of a clean handover. ScheduleAnyway so a
+# replica is still placed when only one schedulable node is left.
+topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: kubernetes.io/hostname
+    whenUnsatisfiable: ScheduleAnyway
+    labelSelector:
+      matchLabels:
+        app.kubernetes.io/name: metrics-server
+        app.kubernetes.io/instance: metrics-server
+
+# No control-plane toleration on purpose. There is no need for one - there are
+# four schedulable agent nodes and metrics-server does not have to be
+# co-located with the apiserver, which reaches it through the Service like any
+# other aggregated API. Keeping cluster addons off kube-server-01..03 leaves
+# their headroom to etcd and the apiserver (which is itself the largest
+# consumer on those nodes, ~2 GiB each as of 2026-10-20).
+
+## ---------------------------------------------------------------------------
+## Resources
+##
+## The chart ships requests but leaves limits commented out, which the
+## require-resource-limits Kyverno policy flags. Memory scales with the number
+## of nodes and pods (roughly 4 MiB per node + 2 MiB per pod); this cluster is
+## 7 nodes and well under 200 pods, so 200Mi of headroom over the request is
+## generous. No CPU limit - throttling the Metrics API makes the HPA stale
+## rather than protecting anything.
+## ---------------------------------------------------------------------------
+resources:
+  requests:
+    cpu: 100m
+    memory: 200Mi
+  limits:
+    memory: 400Mi
+
+## ---------------------------------------------------------------------------
+## Its own metrics
+##
+## metrics-server exports Prometheus metrics about itself. Worth scraping: it
+## is the component that silently goes stale. The useful series is
+##     metrics_server_kubelet_request_total{success="false"}
+## (note the label is `success`, true/false - NOT an HTTP `status` code), which
+## is what shows a kubelet it can no longer reach:
+##     rate(metrics_server_kubelet_request_total{success="false"}[5m]) > 0
+## A steady non-zero rate means a node is unreachable, and the ratio tells you
+## how many: one dead node out of eight holds it at ~1/8 of total requests.
+## Baseline is zero - verified 2026-10-20 with all 8 nodes Ready.
+##
+## Requires the monitoring.coreos.com CRDs, which k8s/monitoring installs.
+## Prometheus runs with serviceMonitorSelectorNilUsesHelmValues: false, so no
+## release label is needed for discovery.
+## ---------------------------------------------------------------------------
+metrics:
+  enabled: true
+
+serviceMonitor:
+  enabled: true
+  interval: 60s
+
+# The APIService registration (v1beta1.metrics.k8s.io) - the object that makes
+# `kubectl top` and the HPA route to this Deployment at all.
+apiService:
+  create: true
+  # Overriding the chart default of true. See the tls block below: with
+  # cert-manager issuing the serving cert and cainjector filling in the CA
+  # bundle, the apiserver can actually verify metrics-server instead of
+  # trusting whatever answers on that Service.
+  insecureSkipTLSVerify: false
+
+## ---------------------------------------------------------------------------
+## Serving certificate (apiserver -> metrics-server)
+##
+## There are two TLS legs here and they are independent. The one above, in the
+## --kubelet-insecure-tls note, is metrics-server -> kubelet, and stays
+## unverified because the kubelets self-sign. This one is the aggregation
+## layer: the kube-apiserver proxying /apis/metrics.k8s.io to this Service.
+##
+## The chart default for this leg is `metrics-server` - the pod mints its own
+## self-signed cert and the APIService is marked insecureSkipTLSVerify: true,
+## so the apiserver accepts any certificate. cert-manager is already a hard
+## dependency of this cluster (every Gateway's certificate comes from it) and
+## its cainjector is running 2/2, so there is no reason to leave this leg
+## unverified: cert-manager issues the cert, and the
+## cert-manager.io/inject-ca-from annotation that addInjectorAnnotations adds
+## makes cainjector keep the APIService's caBundle in step with it, including
+## across renewals.
+##
+## This is a self-signed CA created by cert-manager for this purpose, NOT the
+## letsencrypt-cloudflare ClusterIssuer - Let's Encrypt cannot issue for an
+## in-cluster SAN like metrics-server.kube-system.svc.
+##
+## The tradeoff is a new dependency: if cert-manager is broken AND this
+## certificate expires or the Secret is deleted, metrics-server will not start
+## and `kubectl top` / HPAs stop working. To fall back, set type back to
+## `metrics-server` and apiService.insecureSkipTLSVerify back to true.
+## ---------------------------------------------------------------------------
+tls:
+  type: cert-manager
+  certManager:
+    addInjectorAnnotations: true
+
+# The chart's default securityContext already satisfies every Kyverno policy
+# in this cluster (allowPrivilegeEscalation false, readOnlyRootFilesystem
+# true, runAsNonRoot true, seccompProfile RuntimeDefault, capabilities drop
+# ALL) so it is deliberately not overridden here. hostNetwork stays disabled -
+# Cilium routes the apiserver to the Service fine, and enabling it would trip
+# disallow-host-namespaces-and-paths.

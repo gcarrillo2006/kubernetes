@@ -1,0 +1,111 @@
+# helm repo add cilium https://helm.cilium.io/
+# helm repo update
+# https://docs.cilium.io/en/stable/gettingstarted/k8s-install-default/
+
+# helm install cilium cilium/cilium \
+#   --create-namespace \
+#   --namespace kube-system \
+#   --set kubeProxyReplacement=true \
+#   --set bgpControlPlane.enabled=true \
+#   --set gatewayAPI.enabled=true \
+#   --set installCRDs=true \
+#   --set ingressController.enabled=true
+# helm upgrade cilium cilium/cilium \
+#   --namespace kube-system \
+#   --version 1.20.3 \
+#   --values k8s/cilium/cilium-values.yaml
+
+---
+apiVersion: cilium.io/v2
+kind: CiliumBGPPeerConfig
+metadata:
+  name: standard-router-peer
+spec:
+  ebgpMultihop: 2
+  families:
+    - afi: ipv4
+      safi: unicast
+      advertisements:
+        matchLabels:
+          advertisement: "true"
+---
+apiVersion: cilium.io/v2
+kind: CiliumBGPClusterConfig
+metadata:
+  name: proxmox-bgp-peering
+spec:
+  nodeSelector:
+    matchLabels:
+      bgp-peering: proxmox
+  bgpInstances:
+    - name: proxmox-peering
+      localASN: 65002
+      peers:
+        - name: proxmox-peer
+          peerASN: 65001
+          peerAddress: x.x.x.x    # The IP of your Proxmox Host on the K8s VLAN
+          peerConfigRef:
+            name: standard-router-peer
+---
+apiVersion: cilium.io/v2
+kind: CiliumLoadBalancerIPPool
+metadata:
+  name: cilium-ip-pool
+  namespace: kube-system
+spec:
+  blocks:
+  - cidr: "x.x.x.x/28"     # Traefik's IP pool range
+---
+apiVersion: cilium.io/v2
+kind: CiliumBGPAdvertisement
+metadata:
+  name: advertise-cilium-ingress
+  namespace: kube-system
+  labels:
+    advertisement: "true"
+spec:
+  advertisements:
+    # 1. Advertise the Pod network blocks
+    - advertisementType: "PodCIDR"
+    # 2. Advertise your Traefik LoadBalancer services properly
+    - advertisementType: "Service"
+      service:
+        addresses:
+          - LoadBalancerIP
+      # This targets your services (Leave empty '{}' to target ALL services)
+      selector:
+        matchLabels:
+          # 🟢 TARGETS Cilium's native Ingress & Gateway API managed load balancers
+          cilium.io/ingress: "true"
+---
+apiVersion: cilium.io/v2
+kind: CiliumNodeConfig
+metadata:
+  name: tunnel-via-eth0
+  namespace: kube-system
+spec:
+  nodeSelector:
+    matchLabels:
+      net.cilium/tunnel-interface: eth0
+  defaults:
+    devices: "eth0"
+    tunnel-device: "eth0"
+---
+apiVersion: cilium.io/v2
+kind: CiliumNodeConfig
+metadata:
+  name: tunnel-via-enp6s18
+  namespace: kube-system
+spec:
+  nodeSelector:
+    matchLabels:
+      net.cilium/tunnel-interface: enp6s18
+  defaults:
+    devices: "enp6s18"
+    tunnel-device: "enp6s18"
+###
+# Label the nodes that utilize eth0
+# kubectl label node <node-name-using-eth0> net.cilium/tunnel-interface=eth0
+
+# Label the nodes that utilize enp6s18
+# kubectl label node kube-agent-gpu-01 net.cilium/tunnel-interface=enp6s18

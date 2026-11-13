@@ -1,0 +1,189 @@
+# cilium-v120-values.yaml
+#
+#   helm upgrade cilium cilium/cilium \
+#     --namespace kube-system \
+#     --version 1.20.3 \
+#     --values k8s/cilium/cilium-values.yaml
+#
+# Cilium 1.20 is e2e tested against Kubernetes 1.33 - 1.36.
+
+# 1. Your physical network settings
+k8sServiceHost: "X.X.X.X"
+k8sServicePort: 6443
+
+enableCiliumNodeConfig: true
+#devices: "eth0,enp6s18"
+
+# 🟢 HARDEN IDENTITY REGISTRATION BOUNDARIES
+cluster:
+  name: "production-cluster"         # Naming the cluster context prevents identity collision
+  id: 1                              # Forces unique global mesh validation calculations
+
+hostServices:
+  enabled: true
+
+nodeAddressType: "InternalIP"
+#remoteNodeIdentity:
+#  enabled: true
+
+# 2. Your VM memory stabilization fix
+bpf:
+  masquerade: true
+  #mapDynamicSizeRatio: 0.0025
+  lbExternalClusterIP: true
+  lbBypassFIBLookup: false
+  tproxy: true
+
+enableIPv4Masquerade: true
+#  lbBypassFIBLookup: false
+
+# 3. The Gateway API v1.5 fix
+gatewayAPI:
+  enabled: true
+  gatewayClass:
+    # The GatewayClass "cilium" is applied by hand from
+    # k8s/gateway-api/gatewayapi.yaml, so it carries no Helm ownership
+    # metadata. The chart default here is "auto", which means "create the
+    # GatewayClass if the gateway.networking.k8s.io CRDs are present" - and
+    # they were installed (2026-08-15 22:23) AFTER the last cilium upgrade
+    # (19:50 the same day), so the chart had never rendered it before. The
+    # next upgrade for any reason would have failed with:
+    #   GatewayClass "cilium" exists and cannot be imported into the current
+    #   release: invalid ownership metadata
+    # "false" keeps k8s/gateway-api/gatewayapi.yaml as the single owner. To
+    # hand ownership to Helm instead, drop the GatewayClass from that file and
+    # label/annotate the live object for adoption, then set this back to auto.
+    create: "false"
+
+# 4. Kube-Proxy Replacement Configuration
+# This tells Cilium to completely replace the old kube-proxy service
+kubeProxyReplacement: true
+cni:
+  exclusive: true
+nodePort:
+  enabled: true
+  bindProtection: true
+
+gsoUpload: true
+
+# 5. BGP Control Plane Support
+# Enables Cilium's modern BGP configuration engine
+bgpControlPlane:
+  enabled: true
+
+# 6. Ingress Controller Support
+ingressController:
+  enabled: true
+  default: true                        # Makes Cilium the default ingress class (ingressClassName: cilium)
+  loadbalancerMode: "shared"           # NOTE: key is lowercase 'b' - "loadBalancerMode" is silently ignored by Helm.
+                                        # Confirmed working: single shared LoadBalancer VIP (from CiliumLoadBalancerIPPool,
+                                        # BGP-advertised) now serves all Ingress hostnames via one Envoy listener.
+                                        # After changing this value, the operator needs the Ingress objects touched
+                                        # (e.g. re-applied/annotated) to force a re-reconcile, and cilium-envoy needs a
+                                        # restart to drop any stale listener from the previous mode.
+  hostNetwork:
+    enabled: false                     # Exposed via the BGP-advertised LoadBalancer IP below instead of per-node :8080
+  service:
+    type: LoadBalancer
+    externalTrafficPolicy: Cluster
+
+envoyConfig:
+  enabled: true
+loadBalancer:
+  l7:
+    backend: envoy
+
+ipam:
+  mode: "cluster-pool"
+  operator:
+    clusterPoolIPv4PodCIDRList:
+      - "x.x.x.x/16"
+    clusterPoolIPv4MaskSize: 24
+
+
+# Change this from a restrictive /24 to a wide /16 or /22 that covers your WiFi subnet too!
+routingMode: tunnel
+tunnelProtocol: vxlan
+#ipv4NativeRoutingCIDR: "x.x.x.x/16"
+#routingMode: native
+autoDirectNodeRoutes: false
+
+sysctl:
+  enabled: true
+#endpointRoutes:
+#  enabled: true
+
+# ---------------------------------------------------------------------------
+# 7. Observability
+#
+# Everything here is off in the chart defaults except operator.prometheus,
+# which already listens on 9963 but has no ServiceMonitor. The ServiceMonitors
+# need the monitoring.coreos.com CRDs to exist, so install
+# kube-prometheus-stack (k8s/monitoring/) BEFORE running the helm upgrade that
+# turns these on - otherwise the upgrade fails on unknown kinds.
+#
+# Applying these rolls the cilium DaemonSet (agent metrics change the pod
+# spec), which briefly interrupts the datapath on each node in turn.
+# ---------------------------------------------------------------------------
+
+# cilium-agent: BPF/datapath, policy, identity and endpoint metrics on :9962.
+prometheus:
+  enabled: true
+  port: 9962
+  serviceMonitor:
+    enabled: true
+
+operator:
+  # Already 2 by chart default on a multi-node cluster; pinned explicitly so
+  # the PDB below can never end up guarding a single replica (which would
+  # block `kubectl drain` outright rather than protect anything).
+  replicas: 2
+
+  # Without this, a node drain can evict both operator replicas at once. The
+  # operator is what allocates pod CIDRs from the cluster-pool IPAM and
+  # reconciles the Gateway API / Ingress Envoy config, so while none is
+  # running no new pod on any node can get an IP.
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 1
+    # The chart passes both through, and the API server rejects a PDB that
+    # sets both - this must stay null while minAvailable is set.
+    maxUnavailable: null
+
+  prometheus:
+    enabled: true
+    port: 9963
+    serviceMonitor:
+      enabled: true
+
+# cilium-envoy already exposes :9964 (the cilium-envoy headless Service); this
+# only adds the ServiceMonitor. Covers the L7 proxy that terminates TLS for
+# every Gateway API listener in the cluster.
+envoy:
+  prometheus:
+    enabled: true
+    serviceMonitor:
+      enabled: true
+
+hubble:
+  metrics:
+    # Flow-level metrics on :9965. Kept to a deliberately small set - "flow"
+    # and per-pod HTTP metrics are the main cardinality traps on a cluster
+    # this size. dns:query;ignoreAAAA drops the AAAA half of every lookup.
+    enabled:
+      - dns:query;ignoreAAAA
+      - drop
+      - tcp
+      - icmp
+      - port-distribution
+    enableOpenMetrics: true
+    serviceMonitor:
+      enabled: true
+
+# Ships the upstream Cilium Grafana dashboards as ConfigMaps labelled
+# grafana_dashboard, which the Grafana sidecar picks up (it is configured with
+# searchNamespace: ALL in k8s/monitoring/kube-prometheus-stack-values.yaml).
+dashboards:
+  enabled: true
+  label: grafana_dashboard
+  namespace: kube-system

@@ -1,0 +1,740 @@
+# Kyverno ClusterPolicies.
+#
+#   kubectl apply -f k8s/kyverno/policies.yaml
+#
+# EVERY policy here ships with failureAction: Audit. Nothing is blocked; each
+# violation is recorded in a PolicyReport instead:
+#
+#   kubectl get clusterpolicy
+#   kubectl get policyreport -A
+#   kubectl get policyreport -n <ns> -o wide
+#
+# That is deliberate. Audit first, read the reports for a few days, fix or
+# exclude what shows up, and only then flip individual rules to Enforce. Going
+# straight to Enforce on a running cluster is how you find out at 2am that
+# some chart you forgot about sets runAsUser: 0.
+#
+# To promote one rule once its report is clean:
+#   kubectl patch clusterpolicy <name> --type=json \
+#     -p '[{"op":"replace","path":"/spec/rules/0/validate/failureAction","value":"Enforce"}]'
+# and re-read the note about admissionController.replicas in kyverno-values.yaml
+# before you do.
+#
+# Namespace exclusions below cover the infrastructure components whose own
+# charts control their pod specs and which would otherwise produce permanent,
+# un-actionable findings. kube-system, kube-public, kube-node-lease and kyverno
+# are filtered globally in kyverno-values.yaml and need no repeating.
+#
+# llm-serving is excluded from the non-root and read-only-rootfs rules only:
+# sglang and vLLM cache weights under /root/.cache and torch compiles kernels
+# onto the root filesystem at startup. See the comment in the GPU deployments.
+---
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: disallow-privileged-containers
+  annotations:
+    policies.kyverno.io/title: Disallow privileged containers
+    policies.kyverno.io/category: Pod Security Standards (Baseline)
+    policies.kyverno.io/severity: critical
+    policies.kyverno.io/description: >-
+      A privileged container disables essentially every container isolation
+      boundary and is equivalent to root on the node.
+spec:
+  # Audit-only policies must never block admission, so a Kyverno outage
+  # fails open. Revisit this together with admissionController.replicas
+  # if any rule is ever promoted to Enforce.
+  failurePolicy: Ignore
+  background: true
+  rules:
+    - name: privileged-containers
+      match:
+        any:
+          - resources:
+              kinds:
+                - Pod
+      exclude:
+        any:
+          - resources:
+              namespaces:
+                # Control plane and the infra whose charts own their own pod
+                # specs. The resourceFilters in kyverno-values.yaml keep these
+                # out of the ADMISSION path; they have to be repeated here
+                # because the reports controller's background scan does not
+                # consult resourceFilters, and without them these namespaces
+                # generate several hundred permanent, un-actionable findings.
+                - kube-system
+                - kube-public
+                - kube-node-lease
+                - cilium-secrets
+                - gpu-operator
+                - node-feature-discovery
+                - monitoring
+                - cert-manager
+                - gateway-system
+                - nvidia-device-plugin
+                - topolvm-system
+                # Not deployed yet; excluded in advance.
+                - argocd
+      validate:
+        failureAction: Audit
+        message: >-
+          Privileged mode is disallowed. Set
+          securityContext.privileged to false.
+        pattern:
+          spec:
+            =(ephemeralContainers):
+              - =(securityContext):
+                  =(privileged): "false"
+            =(initContainers):
+              - =(securityContext):
+                  =(privileged): "false"
+            containers:
+              - =(securityContext):
+                  =(privileged): "false"
+---
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: disallow-host-namespaces-and-paths
+  annotations:
+    policies.kyverno.io/title: Disallow host namespaces and hostPath volumes
+    policies.kyverno.io/category: Pod Security Standards (Baseline)
+    policies.kyverno.io/severity: high
+    policies.kyverno.io/description: >-
+      Sharing the host's network, PID or IPC namespace, or mounting a host
+      directory, breaks the boundary between the pod and the node it lands on.
+spec:
+  # Audit-only policies must never block admission, so a Kyverno outage
+  # fails open. Revisit this together with admissionController.replicas
+  # if any rule is ever promoted to Enforce.
+  failurePolicy: Ignore
+  background: true
+  rules:
+    - name: host-namespaces
+      match:
+        any:
+          - resources:
+              kinds:
+                - Pod
+      exclude:
+        any:
+          - resources:
+              namespaces:
+                # Control plane and the infra whose charts own their own pod
+                # specs. The resourceFilters in kyverno-values.yaml keep these
+                # out of the ADMISSION path; they have to be repeated here
+                # because the reports controller's background scan does not
+                # consult resourceFilters, and without them these namespaces
+                # generate several hundred permanent, un-actionable findings.
+                - kube-system
+                - kube-public
+                - kube-node-lease
+                - cilium-secrets
+                - gpu-operator
+                - node-feature-discovery
+                - monitoring
+                - cert-manager
+                - gateway-system
+                - nvidia-device-plugin
+                - topolvm-system
+                # Not deployed yet; excluded in advance.
+                - argocd
+      validate:
+        failureAction: Audit
+        message: >-
+          hostNetwork, hostPID and hostIPC are disallowed.
+        pattern:
+          spec:
+            =(hostNetwork): "false"
+            =(hostPID): "false"
+            =(hostIPC): "false"
+    - name: host-path-volumes
+      match:
+        any:
+          - resources:
+              kinds:
+                - Pod
+      exclude:
+        any:
+          - resources:
+              namespaces:
+                # Control plane and the infra whose charts own their own pod
+                # specs. The resourceFilters in kyverno-values.yaml keep these
+                # out of the ADMISSION path; they have to be repeated here
+                # because the reports controller's background scan does not
+                # consult resourceFilters, and without them these namespaces
+                # generate several hundred permanent, un-actionable findings.
+                - kube-system
+                - kube-public
+                - kube-node-lease
+                - cilium-secrets
+                - gpu-operator
+                - node-feature-discovery
+                - monitoring
+                - cert-manager
+                - gateway-system
+                - nvidia-device-plugin
+                - topolvm-system
+                # Not deployed yet; excluded in advance.
+                - argocd
+      validate:
+        failureAction: Audit
+        message: >-
+          hostPath volumes are disallowed. Use a PVC (storageClassName
+          topolvm-hdd) or an emptyDir instead.
+        pattern:
+          spec:
+            =(volumes):
+              - X(hostPath): "null"
+---
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: disallow-privilege-escalation
+  annotations:
+    policies.kyverno.io/title: Disallow privilege escalation
+    policies.kyverno.io/category: Pod Security Standards (Restricted)
+    policies.kyverno.io/severity: high
+    policies.kyverno.io/description: >-
+      allowPrivilegeEscalation must be explicitly false. This one applies to
+      llm-serving too - the GPU workloads run as root but have no reason to
+      gain further privileges, and they already set it.
+spec:
+  # Audit-only policies must never block admission, so a Kyverno outage
+  # fails open. Revisit this together with admissionController.replicas
+  # if any rule is ever promoted to Enforce.
+  failurePolicy: Ignore
+  background: true
+  rules:
+    - name: privilege-escalation
+      match:
+        any:
+          - resources:
+              kinds:
+                - Pod
+      exclude:
+        any:
+          - resources:
+              namespaces:
+                # Control plane and the infra whose charts own their own pod
+                # specs. The resourceFilters in kyverno-values.yaml keep these
+                # out of the ADMISSION path; they have to be repeated here
+                # because the reports controller's background scan does not
+                # consult resourceFilters, and without them these namespaces
+                # generate several hundred permanent, un-actionable findings.
+                - kube-system
+                - kube-public
+                - kube-node-lease
+                - cilium-secrets
+                - gpu-operator
+                - node-feature-discovery
+                - monitoring
+                - cert-manager
+                - gateway-system
+                - nvidia-device-plugin
+                - topolvm-system
+                # Not deployed yet; excluded in advance.
+                - argocd
+      validate:
+        failureAction: Audit
+        message: >-
+          securityContext.allowPrivilegeEscalation must be set to false.
+        pattern:
+          spec:
+            =(ephemeralContainers):
+              - securityContext:
+                  allowPrivilegeEscalation: "false"
+            =(initContainers):
+              - securityContext:
+                  allowPrivilegeEscalation: "false"
+            containers:
+              - securityContext:
+                  allowPrivilegeEscalation: "false"
+---
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: require-drop-all-capabilities
+  annotations:
+    policies.kyverno.io/title: Require dropping ALL capabilities
+    policies.kyverno.io/category: Pod Security Standards (Restricted)
+    policies.kyverno.io/severity: medium
+    policies.kyverno.io/description: >-
+      Containers must drop every Linux capability and add back only what they
+      genuinely need (typically nothing; NET_BIND_SERVICE if a port below 1024
+      is unavoidable).
+spec:
+  # Audit-only policies must never block admission, so a Kyverno outage
+  # fails open. Revisit this together with admissionController.replicas
+  # if any rule is ever promoted to Enforce.
+  failurePolicy: Ignore
+  background: true
+  rules:
+    - name: drop-all
+      match:
+        any:
+          - resources:
+              kinds:
+                - Pod
+      exclude:
+        any:
+          - resources:
+              namespaces:
+                # Control plane and the infra whose charts own their own pod
+                # specs. The resourceFilters in kyverno-values.yaml keep these
+                # out of the ADMISSION path; they have to be repeated here
+                # because the reports controller's background scan does not
+                # consult resourceFilters, and without them these namespaces
+                # generate several hundred permanent, un-actionable findings.
+                - kube-system
+                - kube-public
+                - kube-node-lease
+                - cilium-secrets
+                - gpu-operator
+                - node-feature-discovery
+                - monitoring
+                - cert-manager
+                - gateway-system
+                - nvidia-device-plugin
+                - topolvm-system
+                # Not deployed yet; excluded in advance.
+                - argocd
+      validate:
+        failureAction: Audit
+        message: >-
+          securityContext.capabilities.drop must include "ALL".
+        foreach:
+          - list: request.object.spec.containers
+            deny:
+              conditions:
+                all:
+                  - key: ALL
+                    operator: AnyNotIn
+                    value: "{{ element.securityContext.capabilities.drop || `[]` }}"
+---
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: require-run-as-non-root
+  annotations:
+    policies.kyverno.io/title: Require runAsNonRoot
+    policies.kyverno.io/category: Pod Security Standards (Restricted)
+    policies.kyverno.io/severity: high
+    policies.kyverno.io/description: >-
+      Pods must declare runAsNonRoot. llm-serving is excluded - see the header.
+spec:
+  # Audit-only policies must never block admission, so a Kyverno outage
+  # fails open. Revisit this together with admissionController.replicas
+  # if any rule is ever promoted to Enforce.
+  failurePolicy: Ignore
+  background: true
+  rules:
+    - name: run-as-non-root
+      match:
+        any:
+          - resources:
+              kinds:
+                - Pod
+      exclude:
+        any:
+          - resources:
+              namespaces:
+                # Control plane and the infra whose charts own their own pod
+                # specs. The resourceFilters in kyverno-values.yaml keep these
+                # out of the ADMISSION path; they have to be repeated here
+                # because the reports controller's background scan does not
+                # consult resourceFilters, and without them these namespaces
+                # generate several hundred permanent, un-actionable findings.
+                - kube-system
+                - kube-public
+                - kube-node-lease
+                - cilium-secrets
+                - gpu-operator
+                - node-feature-discovery
+                - monitoring
+                - cert-manager
+                - gateway-system
+                - nvidia-device-plugin
+                - topolvm-system
+                # Not deployed yet; excluded in advance.
+                - argocd
+                # GPU images cache weights under /root/.cache.
+                - llm-serving
+      validate:
+        failureAction: Audit
+        message: >-
+          Set securityContext.runAsNonRoot to true, on the pod or on every
+          container.
+        anyPattern:
+          - spec:
+              securityContext:
+                runAsNonRoot: "true"
+          - spec:
+              containers:
+                - securityContext:
+                    runAsNonRoot: "true"
+---
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: require-read-only-root-filesystem
+  annotations:
+    policies.kyverno.io/title: Require a read-only root filesystem
+    policies.kyverno.io/category: Pod Security Standards (Restricted)
+    policies.kyverno.io/severity: medium
+    policies.kyverno.io/description: >-
+      Containers should not be able to write to their own image. Mount an
+      emptyDir over /tmp for the paths that genuinely need to be writable -
+      k8s/registry/registry.yaml does exactly this.
+spec:
+  # Audit-only policies must never block admission, so a Kyverno outage
+  # fails open. Revisit this together with admissionController.replicas
+  # if any rule is ever promoted to Enforce.
+  failurePolicy: Ignore
+  background: true
+  rules:
+    - name: read-only-root-filesystem
+      match:
+        any:
+          - resources:
+              kinds:
+                - Pod
+      exclude:
+        any:
+          - resources:
+              namespaces:
+                # Control plane and the infra whose charts own their own pod
+                # specs. The resourceFilters in kyverno-values.yaml keep these
+                # out of the ADMISSION path; they have to be repeated here
+                # because the reports controller's background scan does not
+                # consult resourceFilters, and without them these namespaces
+                # generate several hundred permanent, un-actionable findings.
+                - kube-system
+                - kube-public
+                - kube-node-lease
+                - cilium-secrets
+                - gpu-operator
+                - node-feature-discovery
+                - monitoring
+                - cert-manager
+                - gateway-system
+                - nvidia-device-plugin
+                - topolvm-system
+                # Not deployed yet; excluded in advance.
+                - argocd
+                # torch compiles kernels onto the rootfs at startup.
+                - llm-serving
+      validate:
+        failureAction: Audit
+        message: >-
+          securityContext.readOnlyRootFilesystem must be set to true.
+        pattern:
+          spec:
+            containers:
+              - securityContext:
+                  readOnlyRootFilesystem: "true"
+---
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: require-seccomp-runtime-default
+  annotations:
+    policies.kyverno.io/title: Require the RuntimeDefault seccomp profile
+    policies.kyverno.io/category: Pod Security Standards (Restricted)
+    policies.kyverno.io/severity: medium
+    policies.kyverno.io/description: >-
+      Without an explicit seccompProfile the container runs unconfined by
+      seccomp, leaving the whole syscall surface reachable.
+spec:
+  # Audit-only policies must never block admission, so a Kyverno outage
+  # fails open. Revisit this together with admissionController.replicas
+  # if any rule is ever promoted to Enforce.
+  failurePolicy: Ignore
+  background: true
+  rules:
+    - name: seccomp-runtime-default
+      match:
+        any:
+          - resources:
+              kinds:
+                - Pod
+      exclude:
+        any:
+          - resources:
+              namespaces:
+                # Control plane and the infra whose charts own their own pod
+                # specs. The resourceFilters in kyverno-values.yaml keep these
+                # out of the ADMISSION path; they have to be repeated here
+                # because the reports controller's background scan does not
+                # consult resourceFilters, and without them these namespaces
+                # generate several hundred permanent, un-actionable findings.
+                - kube-system
+                - kube-public
+                - kube-node-lease
+                - cilium-secrets
+                - gpu-operator
+                - node-feature-discovery
+                - monitoring
+                - cert-manager
+                - gateway-system
+                - nvidia-device-plugin
+                - topolvm-system
+                # Not deployed yet; excluded in advance.
+                - argocd
+      validate:
+        failureAction: Audit
+        message: >-
+          securityContext.seccompProfile.type must be RuntimeDefault
+          (or Localhost).
+        anyPattern:
+          - spec:
+              securityContext:
+                seccompProfile:
+                  type: RuntimeDefault
+          - spec:
+              containers:
+                - securityContext:
+                    seccompProfile:
+                      type: RuntimeDefault
+---
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: require-resource-limits
+  annotations:
+    policies.kyverno.io/title: Require CPU requests and memory limits
+    policies.kyverno.io/category: Best Practices
+    policies.kyverno.io/severity: medium
+    policies.kyverno.io/description: >-
+      A container with no memory limit can take the node down with it. CPU
+      limits are deliberately NOT required - throttling a latency-sensitive
+      workload is usually worse than letting it burst.
+spec:
+  # Audit-only policies must never block admission, so a Kyverno outage
+  # fails open. Revisit this together with admissionController.replicas
+  # if any rule is ever promoted to Enforce.
+  failurePolicy: Ignore
+  background: true
+  rules:
+    - name: resource-limits
+      match:
+        any:
+          - resources:
+              kinds:
+                - Pod
+      exclude:
+        any:
+          - resources:
+              namespaces:
+                # Control plane and the infra whose charts own their own pod
+                # specs. The resourceFilters in kyverno-values.yaml keep these
+                # out of the ADMISSION path; they have to be repeated here
+                # because the reports controller's background scan does not
+                # consult resourceFilters, and without them these namespaces
+                # generate several hundred permanent, un-actionable findings.
+                - kube-system
+                - kube-public
+                - kube-node-lease
+                - cilium-secrets
+                - gpu-operator
+                - node-feature-discovery
+                - monitoring
+                - cert-manager
+                - gateway-system
+                - nvidia-device-plugin
+                - topolvm-system
+                # Not deployed yet; excluded in advance.
+                - argocd
+      validate:
+        failureAction: Audit
+        message: >-
+          Every container needs resources.requests.cpu and
+          resources.limits.memory.
+        pattern:
+          spec:
+            containers:
+              - resources:
+                  requests:
+                    cpu: "?*"
+                  limits:
+                    memory: "?*"
+---
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: disallow-latest-tag
+  annotations:
+    policies.kyverno.io/title: Disallow the latest tag
+    policies.kyverno.io/category: Best Practices
+    policies.kyverno.io/severity: medium
+    policies.kyverno.io/description: >-
+      ":latest" makes a rollout non-reproducible and silently re-pulls a
+      different image on every reschedule. This currently flags shadowsocks,
+      telnyx-sms and the sglang/vLLM deployments.
+spec:
+  # Audit-only policies must never block admission, so a Kyverno outage
+  # fails open. Revisit this together with admissionController.replicas
+  # if any rule is ever promoted to Enforce.
+  failurePolicy: Ignore
+  background: true
+  rules:
+    - name: require-explicit-tag
+      match:
+        any:
+          - resources:
+              kinds:
+                - Pod
+      exclude:
+        any:
+          - resources:
+              namespaces:
+                # Control plane and the infra whose charts own their own pod
+                # specs. The resourceFilters in kyverno-values.yaml keep these
+                # out of the ADMISSION path; they have to be repeated here
+                # because the reports controller's background scan does not
+                # consult resourceFilters, and without them these namespaces
+                # generate several hundred permanent, un-actionable findings.
+                - kube-system
+                - kube-public
+                - kube-node-lease
+                - cilium-secrets
+                - gpu-operator
+                - node-feature-discovery
+                - monitoring
+                - cert-manager
+                - gateway-system
+                - nvidia-device-plugin
+                - topolvm-system
+                # Not deployed yet; excluded in advance.
+                - argocd
+      validate:
+        failureAction: Audit
+        message: >-
+          An explicit image tag is required (a digest is better still).
+        pattern:
+          spec:
+            containers:
+              - image: "*:*"
+    - name: disallow-latest-tag
+      match:
+        any:
+          - resources:
+              kinds:
+                - Pod
+      exclude:
+        any:
+          - resources:
+              namespaces:
+                # Control plane and the infra whose charts own their own pod
+                # specs. The resourceFilters in kyverno-values.yaml keep these
+                # out of the ADMISSION path; they have to be repeated here
+                # because the reports controller's background scan does not
+                # consult resourceFilters, and without them these namespaces
+                # generate several hundred permanent, un-actionable findings.
+                - kube-system
+                - kube-public
+                - kube-node-lease
+                - cilium-secrets
+                - gpu-operator
+                - node-feature-discovery
+                - monitoring
+                - cert-manager
+                - gateway-system
+                - nvidia-device-plugin
+                - topolvm-system
+                # Not deployed yet; excluded in advance.
+                - argocd
+      validate:
+        failureAction: Audit
+        message: >-
+          Using the ":latest" tag is disallowed - pin a version.
+        pattern:
+          spec:
+            containers:
+              - image: "!*:latest"
+---
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: restrict-image-registries
+  annotations:
+    policies.kyverno.io/title: Restrict image registries
+    policies.kyverno.io/category: Best Practices
+    policies.kyverno.io/severity: high
+    policies.kyverno.io/description: >-
+      Images may only come from registries this cluster actually uses.
+spec:
+  # Audit-only policies must never block admission, so a Kyverno outage
+  # fails open. Revisit this together with admissionController.replicas
+  # if any rule is ever promoted to Enforce.
+  failurePolicy: Ignore
+  background: true
+  rules:
+    - name: allowed-registries
+      match:
+        any:
+          - resources:
+              kinds:
+                - Pod
+      exclude:
+        any:
+          - resources:
+              namespaces:
+                # Control plane and the infra whose charts own their own pod
+                # specs. The resourceFilters in kyverno-values.yaml keep these
+                # out of the ADMISSION path; they have to be repeated here
+                # because the reports controller's background scan does not
+                # consult resourceFilters, and without them these namespaces
+                # generate several hundred permanent, un-actionable findings.
+                - kube-system
+                - kube-public
+                - kube-node-lease
+                - cilium-secrets
+                - gpu-operator
+                - node-feature-discovery
+                - monitoring
+                - cert-manager
+                - gateway-system
+                - nvidia-device-plugin
+                - topolvm-system
+                # Not deployed yet; excluded in advance.
+                - argocd
+      validate:
+        failureAction: Audit
+        message: >-
+          Image is not from an allowed registry. Allowed: registry.k8s.io,
+          quay.io, ghcr.io, nvcr.io, reg.kyverno.io, <REDACTED>,
+          docker.io, plus the Docker Hub short names listed in the policy.
+        # A plain allowlist pattern cannot express "any one of these" (Kyverno
+        # patterns have no OR operator, and anyPattern would wrongly reject a
+        # pod that legitimately mixes two registries). foreach + AnyNotIn
+        # evaluates each container's image independently, which is what we
+        # actually want.
+        #
+        # Docker Hub short references ("registry:3", "traefik/whoami:v1.6.0")
+        # carry no registry host, so they cannot be matched by a "docker.io/*"
+        # prefix and are enumerated explicitly. Adding a new Docker Hub image
+        # means adding it here - that is the point of an allowlist.
+        foreach:
+          - list: request.object.spec.containers
+            deny:
+              conditions:
+                all:
+                  - key: "{{ element.image }}"
+                    operator: AnyNotIn
+                    value:
+                      - "registry.k8s.io/*"
+                      - "quay.io/*"
+                      - "ghcr.io/*"
+                      - "nvcr.io/*"
+                      - "reg.kyverno.io/*"
+                      - "<REDACTED>/*"
+                      - "docker.io/*"
+                      - "registry:*"
+                      - "traefik/whoami:*"
+                      - "favonia/cloudflare-ddns:*"
+                      - "shadowsocks/shadowsocks-libev:*"
+                      - "lmsysorg/sglang:*"
+                      - "vllm/vllm-openai:*"
+                      - "oliver006/redis_exporter:*"
