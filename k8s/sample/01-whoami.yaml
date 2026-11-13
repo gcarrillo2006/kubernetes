@@ -1,0 +1,102 @@
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: whoami
+  namespace: traefik-system
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: whoami
+  template:
+    metadata:
+      labels:
+        app: whoami
+    spec:
+      # whoami needs no API access.
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: whoami
+          image: traefik/whoami:v1.6.0
+          # A non-root process can't bind :80, so whoami is moved to :8080.
+          # The Service and Ingress reach it through the named "http" port,
+          # so neither of them changes.
+          env:
+            - name: WHOAMI_PORT_NUMBER
+              value: "8080"
+          ports:
+            - containerPort: 8080
+              name: http
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 5m
+              memory: 16Mi
+            limits:
+              memory: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: whoami
+  namespace: traefik-system
+  #annotations:
+  #  metallb.universe.tf/address-pool: single-ip-pool
+spec:
+  selector:
+    app: whoami
+  ports:
+    - port: 80
+      targetPort: http
+  type: ClusterIP #LoadBalancer
+  #externalTrafficPolicy: Local
+#---
+#apiVersion: v1
+#kind: Service
+#metadata:
+#  name: whoami-routing
+#  namespace: traefik-system
+#spec:
+#  type: ExternalName
+#  externalName: whoami.default.svc.cluster.local
+#  ports:
+#  - port: 80
+#    protocol: TCP
+#    targetPort: 80
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: whoami
+  namespace: traefik-system
+  #annotations:
+  #  kubernetes.io/ingress.class: "nginx"
+spec:
+  ingressClassName: traefik-ingress-class
+  rules:
+  - host: whoami.homelab.test
+    http:
+      paths:
+      - path: /
+        pathType: Exact
+        backend:
+          service:
+            name: whoami
+            port:
+              number: 80
+  defaultBackend:
+    service:
+      name: whoami
+      port:
+        number: 80

@@ -1,0 +1,502 @@
+# kube-prometheus-stack - Prometheus + Alertmanager + Grafana + kube-state-metrics
+# + node-exporter, driven by the Prometheus Operator.
+#
+# Install:
+#   helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
+#   helm repo update
+#   helm upgrade --install kube-prometheus-stack prometheus-community/kube-prometheus-stack \
+#     --namespace monitoring --create-namespace \
+#     --version 92.11.0 \
+#     --values k8s/monitoring/kube-prometheus-stack-values.yaml \
+#     --wait --timeout 15m
+#
+# Helm never upgrades CRDs on `helm upgrade`, so on every chart bump apply the
+# chart's bundled CRDs first (server-side: they are too large for the
+# last-applied annotation):
+#   helm pull prometheus-community/kube-prometheus-stack --version 92.11.0 --untar -d /tmp/kps
+#   kubectl apply --server-side --force-conflicts -f /tmp/kps/kube-prometheus-stack/charts/crds/crds/
+#
+# Grafana's admin password is NOT in this file. Create it out-of-band before
+# installing - do NOT commit it to git:
+#   kubectl create namespace monitoring
+#   kubectl create secret generic grafana-admin \
+#     --namespace monitoring \
+#     --from-literal=admin-user=admin \
+#     --from-literal=admin-password="$(openssl rand -base64 24)"
+#
+# Storage note: topolvm is the only provisioner these components use. As of
+# 2026-10-20 THREE nodes carry storage=topolvm-capable and are Ready -
+# kube-agent-01 (79 GiB free), kube-agent-gpu-01 (68 GiB free) and
+# kube-agent-gpu-02 (196 GiB free). More than one is what makes the HA below
+# real rather than cosmetic: a replica per node means one can be drained
+# without a monitoring blackout. The CSIDriver has storageCapacity: true, so
+# the default scheduler honours free capacity per node on its own - no
+# nodeSelector needed.
+#
+# This has grown from the original single-node deployment (one node, then two
+# on 2026-10-04, then three when kube-agent-gpu-02 came back Ready on
+# 2026-10-20). Note that a PVC does not follow the label: each replica's
+# volume stays on whichever node provisioned it, so adding a capable node does
+# NOT rebalance the existing replicas - both Prometheus and both Alertmanager
+# volumes are still on kube-agent-gpu-01 and kube-agent-01. If the label is
+# removed until only one node is left, both replicas collapse back onto the
+# survivor and the PodDisruptionBudgets below turn a short outage into a drain
+# that never finishes. Check `kubectl get nodes -l storage=topolvm-capable`
+# before assuming HA holds.
+#
+# Grafana is the exception and stays at 1 replica - see its section for why.
+#
+# See k8s/pdb/README.md for the drain procedure and the cluster-wide budget
+# inventory.
+
+fullnameOverride: kube-prometheus-stack
+
+crds:
+  enabled: true
+
+## ---------------------------------------------------------------------------
+## Prometheus
+## ---------------------------------------------------------------------------
+prometheus:
+  enabled: true
+
+  # Routed by k8s/monitoring/gateway.yaml, not by the chart's Ingress. That
+  # HTTPRoute deliberately carries no external-dns annotation: the Prometheus
+  # UI has no authentication of its own, so it gets a valid DNS-01 cert but no
+  # public DNS record - reachable from the LAN VIP only.
+  ingress:
+    enabled: false
+
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 1
+    unhealthyPodEvictionPolicy: AlwaysAllow
+
+  service:
+    # The two replicas scrape independently and a few seconds apart, so the
+    # same query answered by different replicas can differ at the newest
+    # sample. Without affinity the Service round-robins and a Grafana panel
+    # visibly flaps between the two. ClientIP pins each caller (Grafana's pod,
+    # a browser hitting prometheus.homelab.test) to one replica for the
+    # timeout below, which is the standard fix short of putting a
+    # deduplicating querier in front - see the note at the end of this block.
+    sessionAffinity: ClientIP
+    sessionAffinityConfig:
+      clientIP:
+        timeoutSeconds: 10800
+
+  prometheusSpec:
+    # Discover ServiceMonitors/PodMonitors/PrometheusRules in EVERY namespace
+    # regardless of their labels. The chart default (*SelectorNilUsesHelmValues:
+    # true) restricts discovery to objects labelled release=kube-prometheus-stack,
+    # which would silently drop every monitor shipped by the cilium, topolvm,
+    # cert-manager, NFD and gpu-operator charts.
+    serviceMonitorSelectorNilUsesHelmValues: false
+    podMonitorSelectorNilUsesHelmValues: false
+    ruleSelectorNilUsesHelmValues: false
+    probeSelectorNilUsesHelmValues: false
+    scrapeConfigSelectorNilUsesHelmValues: false
+
+    # Two independent Prometheus instances, each scraping every target and
+    # keeping its own copy on its own volume. This is the Prometheus Operator's
+    # intended HA model - there is no clustering or replication between them.
+    #
+    # What it buys: alerting and scraping survive one replica (or one node)
+    # going away. Both replicas evaluate the same rules and fire the same
+    # alerts; Alertmanager deduplicates them, which is why its own replica
+    # count below matters just as much.
+    #
+    # What it costs: 2x scrape load on every target, 2x local storage (two
+    # 50Gi volumes, one per topolvm node), and query results that are
+    # *eventually* identical but not instantaneously so - mitigated by the
+    # ClientIP affinity above.
+    #
+    # The operator adds a `prometheus_replica` external label to tell the two
+    # apart. Rules and dashboards aggregate it away; nothing in this repo
+    # matches on it.
+    replicas: 2
+
+    # Chart default, set explicitly because it is load-bearing here: "soft"
+    # makes the scheduler *prefer* to split the replicas across nodes.
+    # Deliberately not "hard": the pool of topolvm-capable nodes is small (3
+    # as of 2026-10-20, and it was 2 before that), so a hard rule risks
+    # leaving a replica unschedulable when one is cordoned - precisely when HA
+    # is supposed to help.
+    podAntiAffinity: soft
+    podAntiAffinityTopologyKey: kubernetes.io/hostname
+
+    retention: 15d
+    # Hard ceiling below the 50Gi volume so the WAL + head block always have
+    # room to flush; Prometheus starts dropping the oldest blocks at this size.
+    # Applies per replica, so the real footprint is 2x this.
+    retentionSize: 40GiB
+    walCompression: true
+
+    externalLabels:
+      cluster: production-cluster # matches cluster.name in k8s/cilium/cilium-values.yaml
+
+    storageSpec:
+      volumeClaimTemplate:
+        spec:
+          storageClassName: topolvm-hdd
+          accessModes: ["ReadWriteOnce"]
+          resources:
+            requests:
+              storage: 50Gi
+
+    resources:
+      requests:
+        cpu: 200m
+        memory: 2Gi
+      limits:
+        memory: 6Gi
+
+    # External etcd (x.x.x.x) is scraped through additionalScrapeConfigs
+    # instead of the kubeEtcd block - see the etcd section further down.
+    additionalScrapeConfigs: []
+
+## ---------------------------------------------------------------------------
+## Alertmanager
+## ---------------------------------------------------------------------------
+alertmanager:
+  enabled: true
+  # Same as Prometheus: routed by k8s/monitoring/gateway.yaml with no public
+  # DNS record (the Alertmanager UI can silence alerts without authenticating).
+  ingress:
+    enabled: false
+
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 1
+    unhealthyPodEvictionPolicy: AlwaysAllow
+
+  service:
+    # Silences and the notification log gossip between replicas, but they
+    # converge rather than being instantly consistent. Without affinity a
+    # browser can create a silence against one replica and then be sent to the
+    # other on refresh, where it has not landed yet and appears to have been
+    # lost. ClientIP keeps a session on one replica.
+    sessionAffinity: ClientIP
+    sessionAffinityConfig:
+      clientIP:
+        timeoutSeconds: 10800
+
+  alertmanagerSpec:
+    # Unlike Prometheus, Alertmanager genuinely clusters: the operator wires
+    # --cluster.peer between the replicas (gossip on 9094) so they share
+    # silences, the notification log and inhibition state. The practical
+    # effect is that the duplicate alerts arriving from the two Prometheus
+    # replicas are deduplicated into one notification, and a silence set on
+    # either replica is honoured by both.
+    #
+    # Two is the right number here, not three: the cluster needs a majority
+    # only for nothing - it is gossip, not Raft - and each replica costs a
+    # 5Gi volume on one of the topolvm-capable nodes.
+    replicas: 2
+
+    # Same reasoning as Prometheus: prefer separate nodes, do not require it.
+    podAntiAffinity: soft
+    podAntiAffinityTopologyKey: kubernetes.io/hostname
+
+    retention: 120h
+    storage:
+      volumeClaimTemplate:
+        spec:
+          storageClassName: topolvm-hdd
+          accessModes: ["ReadWriteOnce"]
+          resources:
+            requests:
+              storage: 5Gi
+    resources:
+      requests:
+        cpu: 10m
+        memory: 64Mi
+      limits:
+        memory: 256Mi
+
+## ---------------------------------------------------------------------------
+## Grafana
+## ---------------------------------------------------------------------------
+grafana:
+  enabled: true
+
+  # Deliberately NOT 2 replicas, and deliberately no podDisruptionBudget.
+  #
+  # Grafana keeps its state (users, preferences, UI-saved dashboards,
+  # annotations, Grafana-managed alert rules) in a SQLite file on the PVC
+  # below. Two replicas can only share that safely via an external database -
+  # SQLite on a shared RWX volume with two writers corrupts, and two replicas
+  # on two separate RWO volumes silently diverge.
+  #
+  # The options were: run a dedicated Postgres for Grafana, or drop
+  # persistence entirely and treat Grafana as disposable (which is viable
+  # here - as of 2026-10-04 all 27 dashboards are provisioned from ConfigMaps
+  # by the sidecar below, there is one user from the Secret, and there are no
+  # Grafana-managed alert rules or annotations). Neither was wanted, so
+  # Grafana stays a singleton with its state intact.
+  #
+  # A minAvailable: 1 budget on a single replica is a drain deadlock, not
+  # protection - see the first section of k8s/pdb/README.md - so there is no
+  # PDB here. Draining Grafana's node means a short outage until it
+  # reschedules; the PVC is on topolvm so it reschedules onto that same node.
+  #
+  # To revisit: set replicas: 2 AND point grafana.ini at a shared database,
+  # or set persistence.enabled: false. Raising replicas alone will corrupt or
+  # split the state.
+  replicas: 1
+
+  # Credentials come from the grafana-admin Secret created out-of-band (see
+  # the header), so no password is stored in this repo.
+  admin:
+    existingSecret: grafana-admin
+    userKey: admin-user
+    passwordKey: admin-password
+
+  # Routing is handled by the Gateway API resources in
+  # k8s/monitoring/gateway.yaml, not by the chart's Ingress.
+  ingress:
+    enabled: false
+
+  persistence:
+    enabled: true
+    type: pvc
+    storageClassName: topolvm-hdd
+    accessModes: ["ReadWriteOnce"]
+    size: 10Gi
+
+  grafana.ini:
+    server:
+      root_url: https://grafana.homelab.test
+    analytics:
+      check_for_updates: false
+      reporting_enabled: false
+    users:
+      # Homelab with a single admin: no open sign-up, no anonymous access.
+      allow_sign_up: false
+
+  sidecar:
+    dashboards:
+      enabled: true
+      label: grafana_dashboard
+      # Pick up dashboard ConfigMaps from any namespace, so the ones shipped by
+      # the cilium chart (kube-system) and anything dropped elsewhere load
+      # without being copied into monitoring/.
+      searchNamespace: ALL
+      labelValue: ""
+    datasources:
+      enabled: true
+      searchNamespace: ALL
+
+    # Both sidecars shipped with no requests and no limits at all, so ~165Mi
+    # of real usage was invisible to the scheduler and neither container could
+    # be evicted predictably under node pressure. Measured 2026-10-20:
+    # sc-dashboard 86Mi, sc-datasources 79Mi, ~1m CPU each. They are
+    # list/watch loops over ConfigMaps - their footprint tracks the number of
+    # dashboards (27 today), not traffic, so it is stable.
+    resources:
+      requests:
+        cpu: 10m
+        memory: 64Mi
+      limits:
+        memory: 192Mi
+
+  # Sized from measurement on 2026-10-20, not estimated. The previous values
+  # (request 128Mi / limit 512Mi) were a guess made before this Grafana had
+  # any dashboards loaded, and it had drifted badly:
+  #
+  #   grafana container actual : 488Mi  = 95.3% of the old 512Mi limit
+  #   whole pod actual         : 653Mi  vs 128Mi requested (5.1x under)
+  #
+  # The 3-day working-set trend was a climbing sawtooth - GC reclaimed down to
+  # 293Mi once, then it walked back up 296 -> 344 -> 364 -> 477 - so it was
+  # heading for an OOMKill rather than sitting at a plateau.
+  #
+  # Request is set at roughly steady-state usage so the scheduler accounts for
+  # this pod honestly; the limit leaves ~2x headroom for dashboard loads and
+  # query spikes.
+  resources:
+    requests:
+      cpu: 50m
+      memory: 512Mi
+    limits:
+      memory: 1Gi
+
+  # Grafana is a Go binary and the Go runtime does not read the cgroup limit.
+  # Left alone it sizes the heap from GOGC and will happily grow past the
+  # container limit and get OOMKilled - which is exactly the sawtooth above.
+  # GOMEMLIMIT gives the GC a ceiling to work against, set below the 1Gi limit
+  # so collection gets aggressive before the kernel intervenes. It is a soft
+  # limit: Go will exceed it rather than deadlock if live data genuinely needs
+  # more, so it degrades into GC thrash (visible as CPU) instead of a kill.
+  env:
+    GOMEMLIMIT: 900MiB
+
+## ---------------------------------------------------------------------------
+## kube-state-metrics / node-exporter
+## ---------------------------------------------------------------------------
+kubeStateMetrics:
+  enabled: true
+
+kube-state-metrics:
+  metricLabelsAllowlist:
+    # Lets Grafana/alerts group workloads by their app label, which is the
+    # convention every manifest in this repo uses.
+    - pods=[app]
+    - deployments=[app]
+
+  # kube-state-metrics is the source for every workload-level alert in
+  # defaultRules (KubePodCrashLooping, KubeDeploymentReplicasMismatch, ...).
+  # At 1 replica a node drain blinded all of them for as long as the pod took
+  # to reschedule - precisely during the window where they matter most.
+  #
+  # Both replicas serve the full metric set (this is not sharded), so
+  # Prometheus scrapes the same series twice, distinguished by the `pod` and
+  # `instance` labels. That is the intended HA mode for kube-state-metrics and
+  # it is safe for alerting - `kube_*` rules aggregate away instance - but it
+  # does roughly double this job's series count. If that cost is not wanted,
+  # drop back to 1 replica and delete the podDisruptionBudget with it.
+  replicas: 2
+  podDisruptionBudget:
+    minAvailable: 1
+    unhealthyPodEvictionPolicy: AlwaysAllow
+  # The subchart sets no affinity of its own, so without this both replicas
+  # can be scheduled onto the same node - which satisfies the budget on paper
+  # while still losing all workload metrics when that one node goes down.
+  topologySpreadConstraints:
+    - maxSkew: 1
+      topologyKey: kubernetes.io/hostname
+      whenUnsatisfiable: ScheduleAnyway
+      labelSelector:
+        matchLabels:
+          app.kubernetes.io/name: kube-state-metrics
+
+nodeExporter:
+  enabled: true
+
+prometheus-node-exporter:
+  # The chart's default toleration (operator: Exists) already covers the
+  # control-plane NoSchedule taint on kube-server-01..03, so node-exporter
+  # runs on all 7 nodes.
+  prometheus:
+    monitor:
+      enabled: true
+      relabelings:
+        # Replace the pod-IP instance label with the node name, so node
+        # metrics stay attributable across pod restarts.
+        - action: replace
+          sourceLabels: [__meta_kubernetes_pod_node_name]
+          targetLabel: instance
+
+## ---------------------------------------------------------------------------
+## Prometheus Operator
+## ---------------------------------------------------------------------------
+prometheusOperator:
+  enabled: true
+
+  # No podDisruptionBudget here on purpose, even though the chart exposes
+  # prometheusOperator.podDisruptionBudget.enabled. Verified against chart
+  # 91.4.1: the operator Deployment template hardcodes `replicas: 1` and the
+  # chart offers no value to raise it. Enabling the budget would render
+  # minAvailable: 1 against that single replica, which does not keep the
+  # operator up - it makes `kubectl drain` hang on its node until the PDB is
+  # deleted by hand.
+  #
+  # Losing the operator during a drain is survivable anyway: it only
+  # reconciles CRs into the Prometheus/Alertmanager StatefulSets. While it is
+  # down, already-running Prometheus keeps scraping and alerting; only changes
+  # to ServiceMonitors and PrometheusRules stop being picked up, and they are
+  # applied once it comes back.
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      memory: 512Mi
+
+## ---------------------------------------------------------------------------
+## Control-plane scrape targets
+##
+## Verified against this cluster on 2026-09-17 by curling each endpoint from an
+## in-cluster pod; the disabled ones below are disabled because they are not
+## reachable as deployed, not as a preference. Leaving them enabled would just
+## produce permanently-down targets and firing KubeScheduler/KubeEtcd*Down
+## alerts.
+## ---------------------------------------------------------------------------
+kubeApiServer:
+  enabled: true
+
+kubelet:
+  enabled: true
+  serviceMonitor:
+    # cAdvisor is the source of all container CPU/memory/network metrics.
+    cAdvisor: true
+    probes: true
+    resource: true
+    # The chart still defaults to the pre-1.18 path /metrics/resource/v1alpha1,
+    # which 404s on this cluster's v1.35 kubelets (verified: 7/7 targets down
+    # before this was set).
+    resourcePath: /metrics/resource
+
+coreDns:
+  enabled: true # kube-dns Service already exposes port 9153 - verified returning metrics
+
+kubeDns:
+  enabled: false # this cluster runs CoreDNS, not the legacy kube-dns
+
+kubeProxy:
+  # Cilium runs with kubeProxyReplacement: true (confirmed via `cilium-dbg
+  # status`), so kube-proxy is not in the datapath and its metrics are
+  # meaningless here. The kube-proxy DaemonSet is still present in kube-system
+  # as a leftover from the pre-Cilium install and should be removed separately.
+  enabled: false
+
+kubeControllerManager:
+  # kube-controller-manager runs with --bind-address=127.0.0.1 on
+  # kube-server-01..03, so :10257 is not reachable from the pod network.
+  # To enable: edit --bind-address to 0.0.0.0 in
+  # /etc/kubernetes/manifests/kube-controller-manager.yaml on each control
+  # plane node (kubelet restarts the static pod automatically), then set this
+  # to true and re-run helm upgrade.
+  enabled: false
+
+kubeScheduler:
+  # Same as above for /etc/kubernetes/manifests/kube-scheduler.yaml (:10259).
+  enabled: false
+
+kubeEtcd:
+  # etcd is external to the cluster (--etcd-servers=https://x.x.x.{1,2,3}:2379)
+  # and does not currently serve the plain-HTTP metrics port 2381 - verified
+  # unreachable from a cluster pod.
+  #
+  # To enable, on each etcd host add to the etcd config/unit:
+  #     --listen-metrics-urls=http://0.0.0.0:2381
+  # then flip this to true. It scrapes over plain HTTP, so keep 2381 firewalled
+  # to the pod/node CIDRs.
+  #
+  # If you would rather scrape the authenticated client port 2379, skip this
+  # block and use prometheus.prometheusSpec.additionalScrapeConfigs with the
+  # apiserver's etcd client cert (/etc/kubernetes/pki/etcd/ on a control plane
+  # node) loaded into a Secret in the monitoring namespace.
+  enabled: false
+  endpoints:
+    - x.x.x.x
+    - x.x.x.x
+    - x.x.x.x
+
+windowsMonitoring:
+  enabled: false # all 7 nodes are Linux
+
+## ---------------------------------------------------------------------------
+## Default alert rules
+## ---------------------------------------------------------------------------
+defaultRules:
+  create: true
+  rules:
+    # Rules for components that are deliberately disabled above would otherwise
+    # fire permanently.
+    etcd: false
+    kubeProxy: false
+    kubeSchedulerAlerting: false
+    kubeSchedulerRecording: false
+    kubeControllerManager: false
+    windows: false

@@ -1,0 +1,28 @@
+# traefik-values.yaml
+
+# Enable the Kubernetes Gateway API provider
+providers:
+  kubernetesIngress:
+    enabled: false         # Turn off traditional Ingress if you only want Gateway API
+  kubernetesGateway:
+    enabled: true          # Enables Traefik's Gateway API controller
+
+# Configure entry points for web traffic
+ports:
+  web:
+    port: 8000
+    expose:
+      default: true
+    exposedPort: 80
+    protocol: TCP
+  websecure:
+    port: 8443
+    expose:
+      default: true
+    exposedPort: 443
+    protocol: TCP
+
+# Optional: Ensure the Traefik Dashboard is enabled for testing
+ingressRoute:
+  dashboard:
+    enabled: true

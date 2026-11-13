@@ -1,0 +1,96 @@
+# Prometheus exporter for the Postgres StatefulSet behind reward-program.
+#
+# Postgres speaks its own protocol, not HTTP, so it can only be scraped
+# through a translator. This runs as a standalone Deployment rather than a
+# sidecar on the StatefulSet because the reward-program manifests are not in
+# this repo - keeping the exporter separate means monitoring can be applied
+# and rolled back without touching that workload.
+#
+# Setup - the exporter needs its own credentials, and they must NOT be
+# committed here:
+#
+#   1. Create a read-only monitoring role in Postgres (do not reuse the
+#      application user):
+#        kubectl exec -n reward-program postgres-0 -- \
+#          psql -U reward_user -d reward_program -c \
+#          "CREATE USER pg_exporter PASSWORD '<pick-one>';
+#           GRANT pg_monitor TO pg_exporter;"
+#
+#   2. Hand it to the exporter as a Secret:
+#        kubectl create secret generic postgres-exporter \
+#          --namespace reward-program \
+#          --from-literal=DATA_SOURCE_NAME='postgresql://pg_exporter:<pick-one>@postgres.reward-program.svc:5432/reward_program?sslmode=disable'
+#
+#   3. kubectl apply -f k8s/monitoring/exporters/postgres-exporter.yaml
+#
+# The matching ServiceMonitor is in k8s/monitoring/servicemonitors.yaml.
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres-exporter
+  namespace: reward-program
+  labels:
+    app: postgres-exporter
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: postgres-exporter
+  template:
+    metadata:
+      labels:
+        app: postgres-exporter
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: postgres-exporter
+          image: quay.io/prometheuscommunity/postgres-exporter:v0.20.1
+          ports:
+            - containerPort: 9187
+              name: metrics
+          envFrom:
+            - secretRef:
+                name: postgres-exporter
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          readinessProbe:
+            httpGet:
+              path: /
+              port: metrics
+            initialDelaySeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /
+              port: metrics
+            initialDelaySeconds: 10
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres-exporter
+  namespace: reward-program
+  labels:
+    app: postgres-exporter
+spec:
+  type: ClusterIP
+  selector:
+    app: postgres-exporter
+  ports:
+    - name: metrics
+      port: 9187
+      targetPort: metrics

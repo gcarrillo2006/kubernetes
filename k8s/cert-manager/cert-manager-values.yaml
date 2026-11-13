@@ -1,0 +1,105 @@
+# Helm values for the cert-manager release.
+#
+# The release was originally installed with only --set crds.enabled=true; this
+# file captures that plus Prometheus scraping, so future upgrades don't need
+# --reuse-values:
+#
+#   helm repo add jetstack https://charts.jetstack.io --force-update
+#   helm upgrade --install cert-manager jetstack/cert-manager \
+#     --namespace cert-manager --create-namespace \
+#     --version v1.21.2 \
+#     --values k8s/cert-manager/cert-manager-values.yaml
+#
+# Requires the monitoring.coreos.com CRDs (install k8s/monitoring first).
+#
+# Worth having: certmanager_certificate_expiration_timestamp_seconds and
+# certmanager_certificate_ready_status are what tell you a renewal is failing
+# *before* a listener starts serving an expired cert - every Gateway in this
+# cluster (registry, reward-program, monitoring) depends on it.
+
+crds:
+  enabled: true
+
+prometheus:
+  enabled: true
+  servicemonitor:
+    # Mutually exclusive with prometheus.podmonitor.enabled - enabling both
+    # makes the chart render fail.
+    enabled: true
+    # The controller, webhook and cainjector Services all already expose
+    # http-metrics on 9402.
+    interval: 60s
+
+# ---------------------------------------------------------------------------
+# Availability across node upgrades
+#
+# All three cert-manager Deployments shipped at replicaCount 1, which meant a
+# drain of whichever node they landed on took certificate issuance, the
+# CA-injection of every webhook's caBundle, and the cert-manager admission
+# webhook itself offline until they were rescheduled. The webhook is the one
+# that bites hardest: while it is down, creating or updating any
+# cert-manager.io resource fails admission.
+#
+# Two replicas + minAvailable: 1 is what makes those PDBs meaningful - the
+# chart's own comment is explicit that a PDB at replicaCount 1 will block
+# `kubectl drain` on the node holding the only pod rather than protect it.
+#
+# The controller and cainjector are leader-elected, so the second replica is a
+# warm standby rather than added throughput; the webhook is stateless and both
+# replicas serve. Extra cost is small: ~3 pods' worth of requests.
+#
+# unhealthyPodEvictionPolicy: AlwaysAllow so a pod that is already failing
+# readiness can still be evicted during a drain instead of pinning it.
+#
+# topologySpreadConstraints are added alongside each one: the chart sets no
+# affinity or spread rules of its own, so without them the scheduler is free
+# to place both replicas on the same node - which leaves the PDB technically
+# satisfied while a single node failure still takes the component out, and
+# turns a drain of that node into evict-wait-evict instead of a clean
+# handover. ScheduleAnyway (not DoNotSchedule) so a replica still gets placed
+# if only one schedulable node is left, e.g. mid-upgrade.
+# ---------------------------------------------------------------------------
+
+replicaCount: 2
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+  unhealthyPodEvictionPolicy: AlwaysAllow
+topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: kubernetes.io/hostname
+    whenUnsatisfiable: ScheduleAnyway
+    labelSelector:
+      matchLabels:
+        app.kubernetes.io/instance: cert-manager
+        app.kubernetes.io/component: controller
+
+webhook:
+  replicaCount: 2
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 1
+    unhealthyPodEvictionPolicy: AlwaysAllow
+  topologySpreadConstraints:
+    - maxSkew: 1
+      topologyKey: kubernetes.io/hostname
+      whenUnsatisfiable: ScheduleAnyway
+      labelSelector:
+        matchLabels:
+          app.kubernetes.io/instance: cert-manager
+          app.kubernetes.io/component: webhook
+
+cainjector:
+  replicaCount: 2
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 1
+    unhealthyPodEvictionPolicy: AlwaysAllow
+  topologySpreadConstraints:
+    - maxSkew: 1
+      topologyKey: kubernetes.io/hostname
+      whenUnsatisfiable: ScheduleAnyway
+      labelSelector:
+        matchLabels:
+          app.kubernetes.io/instance: cert-manager
+          app.kubernetes.io/component: cainjector

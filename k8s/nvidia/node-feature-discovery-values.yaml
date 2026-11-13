@@ -1,0 +1,105 @@
+worker:
+  config:
+    core:
+      # 1. Turn off irrelevant system, kernel, or OS discovery
+      noDefaultLabels: true
+
+      # 2. Only examine standard CPU and PCI slots
+      labelSources:
+        - "cpu"
+        - "pci"
+      sources:
+        - "cpu"
+        - "pci"
+
+      # 3. FIXED FILTER REGEX: Match against the basename (the text AFTER the slash).
+      # This allows general CPU specs and PCI devices, but drops "cpu-cpuid" entirely!
+      labelWhiteList: "^(cpu-model|cpu-pstate|cpu-power|pci)-.*"
+
+    sources:
+      # 4. FIXED CPU CONFIGURATION: NFD expects these attributes to be arrays, not regex strings!
+      cpu:
+        cpuid:
+          # Providing an empty array tells the engine not to match or publish any AVX/SSE flags
+          attributeWhitelist: []
+          attributeBlacklist: []
+
+      # 5. Native PCI filter mapping for your GPU and Accelerators
+      pci:
+        deviceClassWhitelist:
+          - "03" # Display / Graphics Controllers (All GPUs)
+          - "12" # Processing Accelerators (Like Coral Edge TPUs)
+
+# Creates a PodMonitor for the NFD master, worker and gc components (they
+# serve metrics on :8081). Needs the monitoring.coreos.com CRDs - install
+# k8s/monitoring first.
+#
+#   helm upgrade --install node-feature-discovery nfd/node-feature-discovery \
+#     --namespace node-feature-discovery --create-namespace \
+#     --version 0.19.0 \
+#     --values k8s/nvidia/node-feature-discovery-values.yaml
+#
+# NOTE: the gpu-operator release bundles a second, independent copy of NFD
+# (gpu-operator-1785543917-node-feature-discovery-*, 7 worker pods) that also
+# labels every node. That duplication predates this change and is left alone
+# here - collapsing the two is a separate decision, since gpu-operator keys off
+# the labels its own copy produces. Expect two sets of NFD metrics in
+# Prometheus, distinguishable by namespace.
+prometheus:
+  enable: true
+  scrapeInterval: 30s
+
+
+# ---------------------------------------------------------------------------
+# Availability across node upgrades
+#
+# nfd-master is what writes the feature labels onto every node; the workers
+# only report. While master is down no node's labels get updated, which
+# matters here because scheduling for the GPU workloads in llm-serving keys
+# off those labels. At 1 replica a drain of its node took it out entirely.
+#
+# Note the chart spells this `enable`, not the `enabled` that cert-manager,
+# cilium and kyverno use - `enabled: true` here is silently ignored and
+# renders no PDB at all.
+#
+# nfd-worker is a DaemonSet and nfd-gc is a garbage collector that can miss a
+# cycle harmlessly, so neither gets one. DaemonSet pods are not covered by
+# `kubectl drain --ignore-daemonsets` in the first place.
+# ---------------------------------------------------------------------------
+master:
+  replicaCount: 2
+  podDisruptionBudget:
+    enable: true
+    minAvailable: 1
+    unhealthyPodEvictionPolicy: AlwaysAllow
+  # Chart 0.19.0 exposes no topologySpreadConstraints for master, only
+  # affinity - and setting affinity REPLACES the chart default rather than
+  # merging with it, so the nodeAffinity below is the chart's own
+  # control-plane preference copied verbatim and must be kept in sync if the
+  # chart changes it. The podAntiAffinity is what is actually being added:
+  # without it nothing stops both replicas landing on the same node, which
+  # satisfies the PDB on paper while a single node failure still takes
+  # nfd-master out entirely.
+  #
+  # Both terms are "preferred", not "required": with only 3 control-plane
+  # nodes and a NoSchedule taint, a hard rule would leave the second replica
+  # Pending during an upgrade instead of merely co-located.
+  affinity:
+    nodeAffinity:
+      preferredDuringSchedulingIgnoredDuringExecution:
+        - weight: 1
+          preference:
+            matchExpressions:
+              - key: "node-role.kubernetes.io/control-plane"
+                operator: In
+                values: [""]
+    podAntiAffinity:
+      preferredDuringSchedulingIgnoredDuringExecution:
+        - weight: 100
+          podAffinityTerm:
+            topologyKey: kubernetes.io/hostname
+            labelSelector:
+              matchLabels:
+                app.kubernetes.io/name: node-feature-discovery
+                app.kubernetes.io/instance: node-feature-discovery
+                role: master

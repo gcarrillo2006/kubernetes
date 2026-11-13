@@ -1,0 +1,194 @@
+# Helm values for the Kyverno release - admission-time policy enforcement.
+#
+#   helm repo add kyverno https://kyverno.github.io/kyverno/ --force-update
+#   helm upgrade --install kyverno kyverno/kyverno \
+#     --namespace kyverno --create-namespace \
+#     --version 3.9.1 \
+#     --values k8s/kyverno/kyverno-values.yaml
+#
+# Then the policies themselves (they are plain CRs, not part of the chart):
+#   kubectl apply -f k8s/kyverno/policies.yaml
+#   kubectl apply -f k8s/kyverno/kyverno-monitoring.yaml
+#
+# Requires the monitoring.coreos.com CRDs for the ServiceMonitors below, so
+# install k8s/monitoring first (same ordering constraint as cert-manager).
+#
+# Why this exists alongside the hardening already applied to the manifests in
+# this repo: the securityContext blocks in k8s/*/*.yaml only protect the
+# workloads that go through this repo. Kyverno catches everything else - a
+# `kubectl run`, a Helm chart's default values, anything ArgoCD syncs.
+
+# ---------------------------------------------------------------------------
+# Controllers
+# ---------------------------------------------------------------------------
+# Kyverno 3.x splits into four deployments. Only the admission controller is
+# in the request path; the other three do reports and cleanup out of band.
+
+admissionController:
+  # Was 1 replica, on the reasoning that every policy in policies.yaml ships
+  # as Audit, so a restart could not block admissions. That holds for a
+  # restart, but not for a node upgrade: draining the node holding the only
+  # admission-controller pod left the webhook with no endpoint at all until it
+  # was rescheduled, and the API server has to wait out its webhook timeout on
+  # every matching request in the meantime.
+  #
+  # 2 replicas + minAvailable: 1 below means a drain can only ever take one of
+  # them, so an endpoint is always being served. Still go to 3 BEFORE flipping
+  # any policy to Enforce - at 2, losing a node to an involuntary failure
+  # while the other replica is mid-rollout is a real window.
+  #
+  # The chart enables a soft podAntiAffinity on this component by default
+  # (component=admission-controller, topologyKey=kubernetes.io/hostname), so
+  # the two replicas land on different nodes without extra config here.
+  replicas: 2
+  podDisruptionBudget:
+    # The chart auto-enables this whenever replicas > 1; set explicitly so the
+    # intent survives someone lowering replicas, and so the eviction policy is
+    # not left at the chart default.
+    enabled: true
+    minAvailable: 1
+    # Default (IfHealthyBudget) would refuse to evict a not-Ready pod, pinning
+    # a drain behind a pod that is already broken.
+    unhealthyPodEvictionPolicy: AlwaysAllow
+  serviceMonitor:
+    enabled: true
+    interval: 60s
+  container:
+    resources:
+      requests:
+        cpu: 100m
+        # Was 128Mi/384Mi. Measured 2026-11-06: 30d peak 204.3Mi = 53% of the
+        # old limit, so this one was never close to OOM - but the request was
+        # still only ~60% of the real footprint. Raised for parity with the
+        # other three and so this stays comfortable at 3 replicas.
+        memory: 256Mi
+      limits:
+        memory: 512Mi
+
+backgroundController:
+  # Applies mutate/generate rules to resources that already exist. None of the
+  # policies here mutate, so this is only doing background reporting work.
+  #
+  # Deliberately left at 1 replica, unlike admissionController above. This
+  # controller is leader-elected and off the admission path: a node drain
+  # interrupts it, it loses the lease, and a rescheduled pod picks the work
+  # back up. Nothing fails in the meantime, so a second replica would buy
+  # only faster failover on background work, at full duplicate memory cost.
+  #
+  # No PDB for the same reason - minAvailable: 1 against a single replica
+  # does not keep it running, it blocks `kubectl drain` on its node forever.
+  # To make it HA, both lines have to change together:
+  #   replicas: 2
+  #   podDisruptionBudget:
+  #     enabled: true
+  #     minAvailable: 1
+  #     unhealthyPodEvictionPolicy: AlwaysAllow
+  replicas: 1
+  serviceMonitor:
+    enabled: true
+    interval: 60s
+  resources:
+    requests:
+      cpu: 50m
+      # Was 64Mi/128Mi. Measured 2026-11-06: 30d peak working set was 127.5Mi
+      # (background) and 127.7Mi (cleanup) against a 128Mi limit - both sat at
+      # 99.7% of the ceiling. Nothing had been OOMKilled yet, but there was
+      # under half a MiB of headroom, and the old 64Mi request was half the
+      # real steady-state footprint, which makes these Burstable pods early
+      # eviction candidates whenever a node comes under memory pressure.
+      memory: 128Mi
+    limits:
+      memory: 320Mi
+
+reportsController:
+  # Produces the PolicyReport / ClusterPolicyReport objects that Audit-mode
+  # policies write their findings into. This is the component that actually
+  # makes Audit mode useful, so it is not optional here:
+  #   kubectl get policyreport -A
+  #
+  # Deliberately left at 1 replica, unlike admissionController above. This
+  # controller is leader-elected and off the admission path: a node drain
+  # interrupts it, it loses the lease, and a rescheduled pod picks the work
+  # back up. Nothing fails in the meantime, so a second replica would buy
+  # only faster failover on background work, at full duplicate memory cost.
+  #
+  # No PDB for the same reason - minAvailable: 1 against a single replica
+  # does not keep it running, it blocks `kubectl drain` on its node forever.
+  # To make it HA, both lines have to change together:
+  #   replicas: 2
+  #   podDisruptionBudget:
+  #     enabled: true
+  #     minAvailable: 1
+  #     unhealthyPodEvictionPolicy: AlwaysAllow
+  replicas: 1
+  serviceMonitor:
+    enabled: true
+    interval: 60s
+  resources:
+    requests:
+      cpu: 50m
+      # Was 128Mi/256Mi. Measured 2026-11-06: 30d peak 207.5Mi = 81% of the
+      # old limit, and the request was well under the real footprint.
+      memory: 256Mi
+    limits:
+      memory: 512Mi
+
+cleanupController:
+  # Deliberately left at 1 replica, unlike admissionController above. This
+  # controller is leader-elected and off the admission path: a node drain
+  # interrupts it, it loses the lease, and a rescheduled pod picks the work
+  # back up. Nothing fails in the meantime, so a second replica would buy
+  # only faster failover on background work, at full duplicate memory cost.
+  #
+  # No PDB for the same reason - minAvailable: 1 against a single replica
+  # does not keep it running, it blocks `kubectl drain` on its node forever.
+  # To make it HA, both lines have to change together:
+  #   replicas: 2
+  #   podDisruptionBudget:
+  #     enabled: true
+  #     minAvailable: 1
+  #     unhealthyPodEvictionPolicy: AlwaysAllow
+  replicas: 1
+  serviceMonitor:
+    enabled: true
+    interval: 60s
+  resources:
+    requests:
+      cpu: 50m
+      # Was 64Mi/128Mi. Measured 2026-11-06: 30d peak working set was 127.5Mi
+      # (background) and 127.7Mi (cleanup) against a 128Mi limit - both sat at
+      # 99.7% of the ceiling. Nothing had been OOMKilled yet, but there was
+      # under half a MiB of headroom, and the old 64Mi request was half the
+      # real steady-state footprint, which makes these Burstable pods early
+      # eviction candidates whenever a node comes under memory pressure.
+      memory: 128Mi
+    limits:
+      memory: 320Mi
+
+# ---------------------------------------------------------------------------
+# Global config
+# ---------------------------------------------------------------------------
+config:
+  # Namespaces Kyverno's webhook never sees at all. This is a stronger
+  # exclusion than the per-policy "exclude" blocks in policies.yaml: it keeps
+  # Kyverno off the critical path for the components that would have to be
+  # healthy to recover the cluster if Kyverno itself misbehaved.
+  resourceFilters:
+    - "[Event,*,*]"
+    - "[*,kube-system,*]"
+    - "[*,kube-public,*]"
+    - "[*,kube-node-lease,*]"
+    - "[*,kyverno,*]"
+    - "[Node,*,*]"
+    - "[APIService,*,*]"
+    - "[TokenReview,*,*]"
+    - "[SubjectAccessReview,*,*]"
+    - "[SelfSubjectAccessReview,*,*]"
+    - "[Binding,*,*]"
+    - "[ReplicaSet,*,*]"
+    - "[AdmissionReport,*,*]"
+    - "[ClusterAdmissionReport,*,*]"
+    - "[BackgroundScanReport,*,*]"
+    - "[ClusterBackgroundScanReport,*,*]"
+    - "[ClusterRole,*,*]"
+    - "[ClusterRoleBinding,*,*]"
